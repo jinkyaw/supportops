@@ -1,0 +1,23 @@
+# Install once per clone: pre-commit install
+# Scan everything, history included: gitleaks git .
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+        args: [--maxkb=1000]
+
+  - repo: local
+    hooks:
+      # Catches `git add -f .env`, even when no value looks like a known key.
+      - id: no-env-files
+        name: block .env files
+        language: fail
+        entry: Do not commit .env files. Put placeholders in .env.example instead.
+        files: (^|/)\.env(\..+)?$
+        exclude: (^|/)\.env\.example$
