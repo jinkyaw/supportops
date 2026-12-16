@@ -1,6 +1,10 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from supportops_api.llm.errors import LLMServerError
+from supportops_api.main import create_app
+from tests.fakes import FakeLLMClient
+
 
 def test_ask_returns_answer_schema(client: TestClient) -> None:
     response = client.post("/v1/ask", json={"question": "How do I self-host Langfuse?"})
@@ -37,3 +41,35 @@ def test_ask_rejects_invalid_request(client: TestClient, payload: dict) -> None:
     response = client.post("/v1/ask", json=payload)
 
     assert response.status_code == 422
+
+
+def test_ask_returns_model_answer(client: TestClient, fake_llm) -> None:
+    response = client.post(
+        "/v1/ask", json={"question": "  How do I reset my password?  "}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "fake answer"
+    # The model gets the cleaned question and a bounded output budget.
+    assert fake_llm.calls[0]["prompt"] == "How do I reset my password?"
+    assert fake_llm.calls[0]["max_tokens"] > 0
+
+
+def test_ask_degrades_gracefully_when_llm_fails() -> None:
+    failing = FakeLLMClient(error=LLMServerError("provider down"))
+    client = TestClient(create_app(llm_client=failing))
+
+    response = client.post("/v1/ask", json={"question": "hi"})
+
+    # Not a 500: an honest fallback that hands off to a human.
+    assert response.status_code == 200
+    body = response.json()
+    assert body["confidence"] == 0.0
+    assert body["needs_escalation"] is True
+
+
+def test_invalid_request_never_reaches_llm(client: TestClient, fake_llm) -> None:
+    client.post("/v1/ask", json={"question": ""})
+
+    # Validation rejects it first: no tokens spent on bad input.
+    assert fake_llm.calls == []

@@ -1,12 +1,9 @@
 from fastapi.testclient import TestClient
 
-from supportops_api.main import create_app
 
-
-def test_health() -> None:
-    # Arrange
-    app = create_app()
-    client = TestClient(app)
+def test_health(client: TestClient) -> None:
+    # Arrange: `client` fixture (conftest.py) = fresh app with a fake LLM,
+    # so no API key is needed.
 
     # Act
     response = client.get("/health")

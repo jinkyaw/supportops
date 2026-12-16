@@ -1,35 +1,72 @@
+# CI for the Python API. GitHub runs every .yml in .github/workflows/ whose
+# `on:` matches the event. Flow: push/PR -> fresh Ubuntu VM -> checkout ->
+# install uv -> install deps -> lint -> format check -> tests. Any failing
+# step stops the job and marks the commit red.
+
+# Display name in the Actions tab and in PR checks ("api / lint-and-test").
+# One workflow per monorepo part (api, later web), so a red check names the part.
 name: api
 
+# Triggers. push: any branch. pull_request: opened or updated; tests the merge
+# result, which can differ from the branch alone.
+# TODO when web/ has code: add `paths: ['api/**', '.github/workflows/api.yml']`
+# so web-only changes don't run the API checks.
 on:
   push:
   pull_request:
 
+# Least privilege: the job's GITHUB_TOKEN can only read the repo, so a
+# compromised third-party action can't push code or change settings.
 permissions:
   contents: read
 
 jobs:
+  # Job name (free text). Separate jobs would run in parallel on separate VMs.
   lint-and-test:
+    # GitHub-hosted runner: a fresh VM per job per run, destroyed afterwards.
+    # Nothing leaks between runs, so a green result is trustworthy.
     runs-on: ubuntu-latest
+    # Default is 6 hours; a hung test would burn minutes and block the PR.
+    # A normal run takes about 30 seconds.
     timeout-minutes: 10
+    # Every `run:` step executes inside api/ (where pyproject.toml lives).
+    # Does NOT apply to `uses:` steps, which is why the cache glob says api/uv.lock.
     defaults:
       run:
         working-directory: api
     steps:
+      # Copy the repo onto the empty VM.
+      # Pinned to a commit SHA, not @v7: tags are movable labels, and an
+      # attacker who controls the action's repo can repoint them to
+      # malicious code (tj-actions/changed-files, March 2025). A SHA is a
+      # fingerprint of exact code and can't move. Comment = human-readable version.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Install uv so CI matches local. Same SHA pinning.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          # Reuse downloaded packages between runs (seconds instead of minutes).
           enable-cache: true
+          # Cache key: if uv.lock changes, the cache is rebuilt.
           cache-dependency-glob: api/uv.lock
 
+      # Installs Python 3.12 + exact locked versions into .venv.
+      # --locked: fail if uv.lock doesn't match pyproject.toml (forgot to commit
+      # the lock file), instead of silently testing different versions. Like `npm ci`.
       - name: Install Python and dependencies (fail if uv.lock is stale)
         run: uv sync --locked
 
+      # Linter (like ESLint): unused imports, undefined names, bad patterns.
+      # `uv run` runs inside the project's .venv; no activation needed.
+      # Cheap checks first so the job fails fast.
       - name: Lint
         run: uv run ruff check .
 
+      # Formatter (like Prettier). --check only reports, never edits.
+      # Fix locally with: uv run ruff format .
       - name: Format check
         run: uv run ruff format --check .
 
+      # Run the test suite; -q = quiet output. Any failure turns the job red.
       - name: Tests
         run: uv run pytest -q

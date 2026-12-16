@@ -1,18 +1,18 @@
 [project]
 name = "supportops-api"
 version = "0.1.0"
-description = "Add your description here"
+description = "SupportOps API: multi-tenant AI support assistant"
 readme = "README.md"
 authors = [
     { name = "Ajinkya Wankhade", email = "12891478+jinkyaw@users.noreply.github.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "anthropic>=2.21.0",
     "fastapi[standard]>=0.168.0",
+    "openai>=3.69.1",
+    "pydantic-settings>=2.16.4",
 ]
-
-[project.scripts]
-supportops-api = "supportops_api:main"
 
 [build-system]
 requires = ["uv_build>=0.12.9,<0.13.0"]
@@ -21,5 +21,11 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "ruff>=0.17.7",
 ]
+
+[tool.pytest.ini_options]
+# Run `async def test_...` functions without a decorator on each one.
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

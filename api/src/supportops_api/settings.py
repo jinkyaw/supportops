@@ -1,0 +1,29 @@
+"""Typed settings read from environment variables (and api/.env locally).
+
+Fail fast: a missing API key for the selected provider stops startup with a
+clear error, instead of failing on the first user request.
+"""
+
+from typing import Literal
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    llm_provider: Literal["anthropic", "openai"] = "anthropic"
+    # SecretStr: prints as '**********' in logs and reprs, so keys don't leak.
+    anthropic_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
+    # Cheap, fast models are the right default for support answers.
+    anthropic_model: str = "claude-haiku-5-5"
+    # Check the current model list on developers.openai.com before relying on it.
+    openai_model: str = "gpt-5-mini"
+    llm_connect_timeout_s: float = 5.0
+    # Support chat: users give up after ~10-20 s. Per-attempt read timeout,
+    # plus a total budget across all retries.
+    llm_read_timeout_s: float = 20.0
+    llm_total_timeout_s: float = 30.0
+    llm_max_attempts: int = 3
