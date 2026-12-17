@@ -49,9 +49,10 @@ def test_ask_returns_model_answer(client: TestClient, fake_llm) -> None:
     )
 
     assert response.status_code == 200
-    assert response.json()["answer"] == "fake answer"
-    # The model gets the cleaned question and a bounded output budget.
-    assert fake_llm.calls[0]["prompt"] == "How do I reset my password?"
+    assert response.json()["answer"] == "Refunds are accepted within 30 days."
+    # The model gets the cleaned question (inside the grounded prompt) and a
+    # bounded output budget.
+    assert "Question: How do I reset my password?" in fake_llm.calls[0]["prompt"]
     assert fake_llm.calls[0]["max_tokens"] > 0
 
 

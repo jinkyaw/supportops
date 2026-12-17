@@ -1,0 +1,344 @@
+# SupportOps API: how a request flows (living document)
+
+> **What this is:** one page that shows how the SupportOps API works today, end to end:
+> what happens at startup, what happens to one `POST /v1/ask` request, where each step lives in the code,
+> and what happens when something fails.
+> **Rule:** update this file in the same commit as every feature that changes the flow.
+>
+> Last updated: Wed 16 Dec 2026 (day 5). Covers: app factory, `/health`, `/v1/ask`, LLM client layer
+> (adapters, typed errors, retries, total budget), answer schema (validation, repair-retry, fallback), tests, CI.
+
+---
+
+## 0. Status at a glance
+
+| Part | Status | Where |
+|---|---|---|
+| App factory, `/health` | ✅ built, deployed: no | `main.py`, `routes/health.py` |
+| `/v1/ask` request validation | ✅ built | `routes/ask.py` (`AskRequest`) |
+| LLM adapters (Claude, OpenAI) | ✅ built | `llm/anthropic_client.py`, `llm/openai_client.py` |
+| Typed errors | ✅ built | `llm/errors.py` |
+| Retries + backoff + total time budget | ✅ built | `llm/retry.py` |
+| Answer schema: validate, repair once, fall back | ✅ built, ⚠️ **not committed yet** (walkthrough Thu 17 Dec) | `answer.py` |
+| Retrieval | 🟡 **stub** (4 hardcoded demo chunks) | `retrieval.py` |
+| Auth / tenant from token | ⬜ not built (ADR-0002, proposed) | - |
+| Provider fallback (Claude down → OpenAI) | ⬜ not built: one provider per deploy, chosen by settings | - |
+| Provider structured-output mode | ⬜ not built: JSON is requested in the prompt | - |
+| Streaming (SSE), database, deploy | ⬜ not built | - |
+
+---
+
+## 1. The big picture
+
+```
+                         ┌──────────────────────── SupportOps API (FastAPI) ─────────────────────────┐
+                         │                                                                          │
+  client ── POST /v1/ask ──► ① routes/ask.py         ② retrieval.py        ③ answer.py              │
+  {"question": "..."}    │    validate request ──────► get chunks ─────────► build prompt            │
+                         │    (AskRequest)            (stub: demo chunks)   call LLM ──────┐         │
+                         │                                                  validate JSON  │         │
+                         │                                                  repair once    │         │
+                         │                                                  or fall back   │         │
+                         │                                                                 ▼         │
+                         │                                         ④ llm/retry.py  RetryingLLMClient │
+                         │                                            total time budget (30 s)       │
+                         │                                            with_retries: backoff + jitter │
+                         │                                                                 │         │
+                         │                                         ⑤ llm/*_client.py  adapter        │
+                         │                                            SDK errors → our typed errors  │
+                         └─────────────────────────────────────────────────────────────────┼─────────┘
+                                                                                           ▼
+                                                                          Anthropic or OpenAI API
+  client ◄── 200 {"answer", "citations", "confidence", "needs_escalation"} ◄── (always this shape)
+```
+
+**One sentence:** the route validates the question, we attach our own source chunks, the model must answer
+in a strict JSON shape that cites only those chunks, and if anything goes wrong the user still gets a
+polite, valid answer that is flagged for a human.
+
+---
+
+## 2. Where everything lives
+
+```
+supportops/
+├── .github/workflows/api.yml     CI: lint, format check, tests on every push/PR
+├── docs/
+│   ├── flow.md                   ← this file
+│   └── adr/                      decisions: 0001 monorepo, 0002 tenant from auth (proposed)
+└── api/
+    ├── pyproject.toml, uv.lock   dependencies (uv)
+    ├── .env.example              env var names only; real keys live in api/.env (gitignored)
+    ├── src/supportops_api/
+    │   ├── main.py               app factory: create_app(), build_llm_client()
+    │   ├── settings.py           typed env settings (provider, keys, models, timeouts)
+    │   ├── retrieval.py          Chunk + retrieve()            (stub until week 3)
+    │   ├── answer.py             ModelAnswer, AskResponse, prompts, answer_question()
+    │   ├── routes/
+    │   │   ├── health.py         GET /health  (liveness)
+    │   │   └── ask.py            POST /v1/ask (AskRequest, wiring, LLMError fallback)
+    │   └── llm/
+    │       ├── types.py          LLMClient protocol + LLMResult
+    │       ├── errors.py         LLMError and its 4 subclasses
+    │       ├── retry.py          with_retries() + RetryingLLMClient
+    │       ├── anthropic_client.py   ClaudeClient adapter
+    │       └── openai_client.py      OpenAIClient adapter
+    └── tests/
+        ├── fakes.py              FakeLLMClient (scripted replies) + model_json()
+        ├── conftest.py           fixtures: fake_llm, client
+        ├── test_health.py
+        ├── test_ask.py           request validation, basic answer, LLM failure
+        ├── test_answer.py        schema validation, repair, fallback, logging
+        └── test_retry.py         backoff, jitter, retry_after, total budget
+```
+
+---
+
+## 3. Startup: what happens when the server boots
+
+```
+uvicorn starts ──► create_app()                                   main.py
+                     │
+                     ├─ Settings()                                settings.py
+                     │    reads env vars / api/.env
+                     │    LLM_PROVIDER=anthropic|openai, API keys (SecretStr), models, timeouts
+                     │
+                     ├─ build_llm_client(settings)                main.py
+                     │    ├─ key missing? ──► RuntimeError: app refuses to start (fail fast)
+                     │    ├─ adapter = ClaudeClient(...) or OpenAIClient(...)
+                     │    │     SDK's own retries OFF (max_retries=0): we retry in ONE place
+                     │    └─ return RetryingLLMClient(adapter, max_attempts=3, total_timeout_s=30)
+                     │
+                     ├─ app.state.llm_client = that client        one shared client per process
+                     │                                            (it holds a connection pool)
+                     └─ include routers: /health, /v1/ask
+```
+
+**Why an app factory?** Each test calls `create_app(llm_client=FakeLLMClient(...))` and gets a fresh app
+with a fake model: no network, no API key, no state shared between tests.
+
+---
+
+## 4. One request, step by step (`POST /v1/ask`)
+
+| # | What happens | Code | If it fails |
+|---|---|---|---|
+| 1 | FastAPI parses the JSON body into `AskRequest`: `question` is stripped, 1-2000 chars, no extra fields (a client-sent `tenant_id` is rejected) | `routes/ask.py` `AskRequest` | **422**, our code never runs, no tokens spent |
+| 2 | FastAPI injects the shared LLM client | `get_llm_client()` (dependency injection) | - |
+| 3 | Get the chunks to ground the answer in. These are **our** record of what we send the model | `retrieval.py` `retrieve()` | - (stub) |
+| 4 | Build the prompt: sources tagged with IDs + the question; system prompt demands JSON only | `answer.py` `build_prompt()`, `SYSTEM_PROMPT` | - |
+| 5 | Call the model through the retry layer | `answer_question()` → `llm.complete()` | see section 5 |
+| 6 | Validate the reply: `ModelAnswer.model_validate_json(raw, context={"sent_ids": ...})` | `answer.py` `ModelAnswer` | see section 6 |
+| 7 | Build the API response: snippets looked up from **our** chunks, not copied from the model | `answer_question()` | - |
+| 8 | FastAPI checks the result against `AskResponse` and returns JSON | `response_model=AskResponse` | - |
+
+**Example: what goes in and what comes out**
+
+```
+Prompt sent to the model (step 4):                 Model reply (step 5):
+  Sources:                                           {"answer": "Refunds are accepted within 30 days.",
+  [demo_refund#1] Refunds are accepted within 30...   "citations": ["demo_refund#1"],
+  [demo_renewal#1] Auto-renewals can be refunded...   "confidence": 0.9,
+  [demo_shipping#1] Standard shipping takes 3-5...    "needs_escalation": false}
+  [demo_password#1] Reset your password from...
+                                                   API response (step 7):
+  Question: Can I get a refund after 3 weeks?        {"answer": "Refunds are accepted within 30 days.",
+                                                      "citations": [{"source_id": "demo_refund#1",
+                                                        "snippet": "Refunds are accepted within 30 days of purchase."}],
+                                                      "confidence": 0.9, "needs_escalation": false}
+```
+
+---
+
+## 5. Zoom in: the LLM call (steps 5 → provider)
+
+```
+answer_question()
+   │ llm.complete(system, prompt, max_tokens=512)
+   ▼
+RetryingLLMClient.complete()                          llm/retry.py
+   │ asyncio.timeout(30 s) ── budget runs out ──► LLMTimeoutError
+   ▼
+with_retries(call, max_attempts=3)                    llm/retry.py
+   │ max_attempts < 1 ──► ValueError (caller bug, checked before any call)
+   │
+   │ attempt 1 ── ok ──────────────────────────────────────────► return LLMResult
+   │    │ LLMError
+   │    ├─ not retryable (400/401/403/404) ──► raise now
+   │    ├─ last attempt ──► raise
+   │    ├─ 429 with retry_after > max_delay (8 s) ──► raise now (don't hold the user)
+   │    └─ sleep, then attempt 2 ...
+   ▼
+ClaudeClient / OpenAIClient.complete()                llm/*_client.py
+   │ SDK call with timeouts: connect 5 s, read 20 s
+   │ translates SDK exceptions into OUR types:
+   │   timeout / connection drop → LLMTimeoutError    (retryable)
+   │   429                       → LLMRateLimitError  (retryable, carries retry_after)
+   │   5xx                       → LLMServerError     (retryable)
+   │   400/401/403/404           → LLMClientError     (NOT retryable: same request fails again)
+   │   anything else from SDK    → LLMError
+   ▼
+Anthropic / OpenAI
+```
+
+**Backoff math (how long we sleep before retry n = 0, 1, 2...):**
+```
+cap   = min(max_delay=8 s, base_delay=0.5 s × 2^n)     → 0.5 s, 1 s, 2 s, ... never above 8 s
+delay = random(0..cap)                                  "full jitter"
+429 with Retry-After: delay = retry_after (if ≤ 8 s)
+```
+Why jitter: if 1,000 requests fail at once and all retry after exactly 1 s, they hit the recovering
+provider together again (thundering herd). Random delays spread them out.
+
+---
+
+## 6. Zoom in: validating the answer (step 6)
+
+```
+raw text from model
+   │
+   ▼
+ModelAnswer.model_validate_json(raw, context={"sent_ids": {"demo_refund#1", ...}})
+   │
+   ├─ is it JSON at all?                       no → error type "json_invalid"
+   ├─ exactly these 4 keys? (extra="forbid")   no → "extra_forbidden" / "missing"
+   ├─ answer: non-empty string                 no → "string_too_short"
+   ├─ confidence: 0 ≤ x ≤ 1                    no → "less_than_equal" / "greater_than_equal"
+   ├─ needs_escalation: bool                   no → "bool_parsing"
+   └─ citations: every ID in sent_ids?         no → "value_error: unknown citation ids: [...]"
+        (field_validator reads info.context;     (also: no context passed → fails closed)
+         duplicates removed, order kept)
+   │
+   ├── all ok ─────────────────────────────────────────────► step 7: AskResponse
+   │
+   └── ValidationError (one except catches ALL the above)
+         │ log: attempt, model, [field, error type] only
+         │
+         ├─ attempt 1 → REPAIR: same prompt + "Your previous reply was ... It failed validation:
+         │              - citations: unknown citation ids ['demo_fake#9'] ... Reply again with ONLY JSON"
+         │              → call the model again → validate again
+         │
+         └─ attempt 2 → FALLBACK (200): "Sorry, I can't answer right now. A support agent will follow up."
+                        citations=[], confidence=0.0, needs_escalation=true
+```
+
+**Two models, on purpose**
+
+| | `ModelAnswer` | `AskResponse` |
+|---|---|---|
+| Who fills it | the LLM | our code |
+| `citations` | `["demo_refund#1"]` (IDs only) | `[{"source_id", "snippet"}]` |
+| Why | IDs are cheap and checkable; copied text costs tokens and can be misquoted | the snippet comes from our chunk store, so it can't be invented |
+
+**Shape vs meaning:** the JSON can be perfectly valid while citing a document we never sent.
+Field types check the **shape**; the context validator checks the **meaning**.
+
+---
+
+## 7. Error map: every failure, where it's caught, what the user sees
+
+| What goes wrong | Caught where | User gets | Logged |
+|---|---|---|---|
+| Bad request body (empty, too long, wrong type, extra field) | FastAPI + `AskRequest` | **422** with details | FastAPI default |
+| Provider timeout / 429 / 5xx | adapter → `with_retries` retries → still failing → `ask()` `except LLMError` | **200** fallback, escalated | `llm_call_failed error_type=...` |
+| Provider 400/401/403/404 | adapter → raised at once → `ask()` | **200** fallback, escalated | same |
+| 429 asking to wait > 8 s | `with_retries` raises at once → `ask()` | **200** fallback, escalated | same |
+| Whole call sequence > 30 s | `RetryingLLMClient` → `LLMTimeoutError` → `ask()` | **200** fallback, escalated | same |
+| Model reply invalid once | `answer_question()` | **200** real answer (after repair) | `answer_validation_failed attempt=1 ...` |
+| Model reply invalid twice | `answer_question()` | **200** fallback, escalated | two `answer_validation_failed` lines |
+| Bug in our own code (KeyError etc.) | nobody, on purpose | **500** | stack trace; shows up in error-rate alerts |
+
+Why bugs stay 500: catching everything would hide real bugs behind a polite message.
+Catch what you **expect** (providers fail, models misformat); let what you **don't expect** be loud.
+
+---
+
+## 8. Three traces to practise explaining
+
+**A. Happy path:** valid request → 4 chunks → 1 model call → valid JSON → snippet looked up → 200. (1 call)
+
+**B. Made-up citation:** model cites `demo_fake#9` → validator: not in `sent_ids` → log `value_error` →
+repair prompt includes the error → model fixes it → 200 with a real citation. (2 calls)
+
+**C. Provider down:** adapter gets 5xx → `LLMServerError` (retryable) → sleep ~0.5 s → retry → 5xx →
+sleep ~1 s → retry → 5xx → last attempt, raise → `ask()` catches `LLMError` → 200 fallback, escalated. (3 calls)
+
+---
+
+## 9. Security and privacy rules already in the code
+
+- **API keys:** `SecretStr` (prints as `**********`), loaded from env, `api/.env` is gitignored, pre-commit blocks `.env` files and scans for secrets.
+- **No user text in logs:** the route logs only the error type; validation logs only field names and error types, never `input` or `msg` (they can contain the model's text, which can echo PII). A test checks this.
+- **Tenant can't be chosen by the client:** `extra="forbid"` rejects a `tenant_id` in the body (ADR-0002: tenant will come from the verified auth token).
+- **Citations are checked against our own list,** never against anything the model says it was given.
+- **Cost and abuse caps:** question ≤ 2000 chars; `max_tokens=512`; at most 2 model calls per request for validation, each with at most 3 retries inside a 30 s budget.
+
+---
+
+## 10. How it's tested
+
+```
+test ──► FakeLLMClient(replies=["not json", model_json()])     tests/fakes.py
+             each complete() returns the next scripted reply; records every call
+         create_app(llm_client=fake)  →  TestClient.post("/v1/ask", ...)
+         assert on: status, body, len(fake.calls), the prompts sent, caplog
+```
+- No network, no keys, no cost, same result every run. We test **our handling** of every kind of reply;
+  whether the model is *good* is a job for evals (later weeks).
+- `model_json(confidence=7.5)` builds a valid reply with one field broken.
+- `with_retries` takes `sleep` and `rand` as parameters, so retry tests run instantly and check exact delays.
+- **36 tests**:
+  - `test_health.py` (1): `/health` returns ok
+  - `test_ask.py` (11): 6 bad-request cases → 422, max length ok, basic answer, LLM failure → fallback, bad input never reaches the LLM
+  - `test_answer.py` (12): valid reply, repair once, fallback after 2, confidence 7.5, unknown citation (×2),
+    repair prompt content, no PII in logs, LLM error, extra key, duplicate citations, validator fails closed
+  - `test_retry.py` (12): backoff, jitter, retry_after, non-retryable, total budget, the 2 guard fixes
+- Run: `cd api && uv run pytest -q`
+
+**CI** (`.github/workflows/api.yml`, on every push and PR): `uv sync --locked` (fails if `uv.lock` is stale)
+→ `ruff check` → `ruff format --check` → `pytest -q`. Actions are pinned to commit SHAs.
+
+---
+
+## 11. Key decisions and why
+
+| Decision | Alternative | Why we chose this |
+|---|---|---|
+| Retry in one place (`RetryingLLMClient`), SDK retries off | let the SDK retry too | both on = 3 × 3 = 9 calls and a hidden retry count |
+| Total 30 s budget on top of per-call timeouts | per-call timeouts only | worst case would be minutes; a chat user leaves after ~20 s |
+| Typed errors, translated in adapters | catch SDK exceptions everywhere | retry logic and routes never import a vendor SDK; swapping providers changes one file |
+| One repair attempt, then fallback | retry until valid | a second repair rarely fixes what the first couldn't; each try adds seconds and tokens |
+| Model returns citation IDs only | model copies the quote | cheaper, and we can verify IDs; quotes can be misquoted |
+| Fallback = 200 + `needs_escalation` | return 500/503 | the user gets an honest answer and a human follow-up instead of an error page |
+| Validation logic in `answer.py`, route stays thin | logic inside the route | testable without HTTP; the route only wires things together |
+
+---
+
+## 12. Known gaps and what's next
+
+1. **Deploy:** Dockerfile + Fly.io + Neon (next, Thu 17 Dec).
+2. **SSE streaming** endpoint + minimal chat page; log time-to-first-token.
+3. **Provider structured outputs:** turn on each provider's JSON-schema mode in the adapters, so most
+   bad-shape replies never happen (Pydantic still validates: bounds and citations aren't enforced by the provider).
+4. **Code fences:** a model may wrap JSON in ```` ```json ````; today that costs a repair call.
+5. **Real retrieval** (week 3): hybrid BM25 + pgvector, filtered by tenant; replaces the body of `retrieve()`.
+6. **Auth + tenant** (ADR-0002); request id and tenant in every log line.
+7. **Provider fallback** (Claude down → OpenAI), returning the same `AskResponse`.
+
+---
+
+## 13. Glossary
+
+| Term | Meaning here |
+|---|---|
+| Adapter | A class that translates one vendor's SDK into our `LLMClient` interface |
+| Protocol | Python's version of a TypeScript interface: any class with the right method fits |
+| Dependency injection | FastAPI passes the LLM client into the route, so tests can pass a fake |
+| Backoff + jitter | Wait longer after each failure, with randomness so clients don't retry in sync |
+| Retry-After | Header where the provider says how many seconds to wait |
+| Chunk | A small piece of a help document that can be retrieved and cited |
+| Citation | The ID of the chunk an answer came from: the proof behind the answer |
+| Validation context | Extra data passed into Pydantic validation (here: the IDs we sent) |
+| Repair-retry | Re-asking the model with the validation errors so it can fix its reply |
+| Fallback | The safe answer returned when we can't produce a valid one |
+| Fail closed | When unsure, reject (e.g. no `sent_ids` → treat every citation as invalid) |
