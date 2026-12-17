@@ -1,6 +1,5 @@
 """Adapter: OpenAI SDK -> LLMClient contract. Same shape as ClaudeClient."""
 
-import httpx
 import openai
 
 from supportops_api.llm.anthropic_client import parse_retry_after
@@ -21,7 +20,7 @@ class OpenAIClient:
         self._model = model
         self._sdk = openai.AsyncOpenAI(
             api_key=api_key,
-            timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
+            timeout=openai.Timeout(read_timeout, connect=connect_timeout),
             max_retries=0,  # retries live in RetryingLLMClient only
         )
 

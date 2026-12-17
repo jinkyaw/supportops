@@ -1,0 +1,24 @@
+# Files Docker must NOT send into the build (the "build context").
+# Same idea as .gitignore, but for `COPY . /app`.
+
+# Secrets: never baked into an image (anyone who pulls it can read every layer).
+.env
+.env.*
+!.env.example
+
+# Local virtualenv: built for macOS/arm64; the image builds its own for Linux.
+.venv
+
+# Caches and build junk: bigger context, slower builds, no value at runtime.
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Tests stay out of the production image (CI runs them before deploy).
+tests/
+
+# Editor/OS files.
+.DS_Store
+.vscode/
+.idea/

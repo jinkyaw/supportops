@@ -1,7 +1,8 @@
 """Adapter: Anthropic SDK -> LLMClient contract."""
 
+from collections.abc import Mapping
+
 import anthropic
-import httpx
 
 from supportops_api.llm.errors import (
     LLMClientError,
@@ -13,7 +14,7 @@ from supportops_api.llm.errors import (
 from supportops_api.llm.types import LLMResult
 
 
-def parse_retry_after(headers: httpx.Headers) -> float | None:
+def parse_retry_after(headers: Mapping[str, str]) -> float | None:
     """Retry-After in seconds, or None if missing or not a number."""
     value = headers.get("retry-after")
     try:
@@ -31,7 +32,7 @@ class ClaudeClient:
             api_key=api_key,
             # Separate budgets: connect fails fast if the host is unreachable;
             # read is long because generation takes seconds.
-            timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
+            timeout=anthropic.Timeout(read_timeout, connect=connect_timeout),
             # The SDK retries by default. We retry in one place
             # (RetryingLLMClient); leaving both on multiplies attempts
             # (3 x 3 = 9 calls) and hides the real retry count.
