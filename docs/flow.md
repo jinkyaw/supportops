@@ -24,7 +24,7 @@
 | Auth / tenant from token | ⬜ not built (ADR-0002, proposed) | - |
 | Provider fallback (Claude down → OpenAI) | ⬜ not built: one provider per deploy, chosen by settings | - |
 | Provider structured-output mode | ⬜ not built: JSON is requested in the prompt | - |
-| Docker image + Render deploy | ✅ built (placeholder key: `/v1/ask` returns the honest fallback until a real provider key is set) | `api/Dockerfile` |
+| Docker image + Render deploy | ✅ built (live with Groq `qwen/qwen3.8-27b` since Fri 18 Dec, ADR-0003) | `api/Dockerfile` |
 | Streaming `POST /v1/ask/stream` (SSE) + TTFT log | ✅ built Thu 17 Dec, ⚠️ explain-back owed before commit | `stream_answer.py`, `routes/ask.py`, `llm/retry.py` (`stream`) |
 | Database | ⬜ not built | - |
 
@@ -356,6 +356,7 @@ client ──POST {"question"}──► ask_stream()                         rou
 
 1. **Real LLM on the live demo:** free open-model API (decide + terms briefing Fri 18 Dec); one env var on Render.
 2. **Chat page** (Next.js) consuming `/v1/ask/stream` with fetch (cancel + error states).
+2a. **Found Fri 18 Dec (live demo):** model self-reported `confidence` isn't calibrated (said 1.0 while escalating "not in the docs"), so it becomes an eval case: confidence must track correctness. Dockerfile hard-codes port 8080; read `$PORT` instead (twelve-factor). Test fixture uses `TestClient` without `with` (new event loop per request): fine with fakes, breaks a shared real HTTP client.
 2b. **Streaming gaps:** no token counts/cost for streams yet; no SSE keep-alive pings tuned; adapters' `stream()` only tested via Docker smoke (no unit test against a mocked HTTP stream).
 3. **Provider structured outputs:** turn on each provider's JSON-schema mode in the adapters, so most
    bad-shape replies never happen (Pydantic still validates: bounds and citations aren't enforced by the provider).
