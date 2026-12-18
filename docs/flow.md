@@ -14,17 +14,19 @@
 
 | Part | Status | Where |
 |---|---|---|
-| App factory, `/health` | ✅ built, deployed: no | `main.py`, `routes/health.py` |
+| App factory, `/health` | ✅ built, **deployed on Render** (https://supportops-yx5z.onrender.com) | `main.py`, `routes/health.py` |
 | `/v1/ask` request validation | ✅ built | `routes/ask.py` (`AskRequest`) |
 | LLM adapters (Claude, OpenAI) | ✅ built | `llm/anthropic_client.py`, `llm/openai_client.py` |
 | Typed errors | ✅ built | `llm/errors.py` |
 | Retries + backoff + total time budget | ✅ built | `llm/retry.py` |
-| Answer schema: validate, repair once, fall back | ✅ built, ⚠️ **not committed yet** (walkthrough Thu 17 Dec) | `answer.py` |
+| Answer schema: validate, repair once, fall back | ✅ built | `answer.py` |
 | Retrieval | 🟡 **stub** (4 hardcoded demo chunks) | `retrieval.py` |
 | Auth / tenant from token | ⬜ not built (ADR-0002, proposed) | - |
 | Provider fallback (Claude down → OpenAI) | ⬜ not built: one provider per deploy, chosen by settings | - |
 | Provider structured-output mode | ⬜ not built: JSON is requested in the prompt | - |
-| Streaming (SSE), database, deploy | ⬜ not built | - |
+| Docker image + Render deploy | ✅ built (placeholder key: `/v1/ask` returns the honest fallback until a real provider key is set) | `api/Dockerfile` |
+| Streaming `POST /v1/ask/stream` (SSE) + TTFT log | ✅ built Thu 17 Dec, ⚠️ explain-back owed before commit | `stream_answer.py`, `routes/ask.py`, `llm/retry.py` (`stream`) |
+| Database | ⬜ not built | - |
 
 ---
 
@@ -314,10 +316,47 @@ test ──► FakeLLMClient(replies=["not json", model_json()])     tests/fakes
 
 ---
 
+## 11b. Streaming: `POST /v1/ask/stream` (added Thu 17 Dec)
+
+```
+client ──POST {"question"}──► ask_stream()                         routes/ask.py
+            (AskRequest: tenant_id in body → 422, same as /v1/ask)
+               │ started_at = clock()   ← TTFT clock starts BEFORE retrieval
+               ▼
+          retrieve() ──► chunks (OUR sent IDs)
+               ▼
+          stream_answer()                                          stream_answer.py
+               │  llm.stream(plain text + inline [source_id] markers)
+               ▼
+          RetryingLLMClient.stream()                               llm/retry.py
+               │  with_retries(open stream + wait for 1st token)   ← retries ONLY here
+               │  after the 1st token: no retries (would glue 2 answers together)
+               ▼
+          ClaudeClient.stream()  ── async with messages.stream ──► Anthropic (SSE)
+               │  text deltas
+               ▼
+   event: token {text}  ×N      (1st one → ttft_ms)
+   event: done  {citations: valid only + OUR snippets, needs_escalation, citation_warning}
+   or event: error {message, needs_escalation: true}     ← never both
+   + one log line: stream_finished outcome= ttft_ms= total_ms= deltas= chars=
+```
+
+| Decision | Why |
+|---|---|
+| Stream prose, validate citations at the END | tokens are shown before they can be checked: validation becomes an audit; unknown citation → `needs_escalation` + `citation_warning` so the UI marks the answer unverified |
+| Retry only before the first token | a retry after tokens were shown would start a different answer |
+| `aclosing(...)` at every layer | client disconnect → FastAPI closes the route generator → each layer closes the one below → `async with` closes the provider HTTP stream → generation and billing stop |
+| POST, not GET (`EventSource`) | GET would put the question in the URL, which proxies log (PII) |
+| FastAPI built-in `EventSourceResponse` | no new dependency; sets `Cache-Control: no-cache` and `X-Accel-Buffering: no` so proxies don't buffer tokens |
+| TTFT = request arrival → 1st token event | what the user feels, including retrieval |
+
+---
+
 ## 12. Known gaps and what's next
 
-1. **Deploy:** Dockerfile + Fly.io + Neon (next, Thu 17 Dec).
-2. **SSE streaming** endpoint + minimal chat page; log time-to-first-token.
+1. **Real LLM on the live demo:** free open-model API (decide + terms briefing Fri 18 Dec); one env var on Render.
+2. **Chat page** (Next.js) consuming `/v1/ask/stream` with fetch (cancel + error states).
+2b. **Streaming gaps:** no token counts/cost for streams yet; no SSE keep-alive pings tuned; adapters' `stream()` only tested via Docker smoke (no unit test against a mocked HTTP stream).
 3. **Provider structured outputs:** turn on each provider's JSON-schema mode in the adapters, so most
    bad-shape replies never happen (Pydantic still validates: bounds and citations aren't enforced by the provider).
 4. **Code fences:** a model may wrap JSON in ```` ```json ````; today that costs a repair call.

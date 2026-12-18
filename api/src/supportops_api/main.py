@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI
 
 from supportops_api.llm.anthropic_client import ClaudeClient
@@ -48,6 +50,13 @@ def create_app(llm_client: LLMClient | None = None) -> FastAPI:
     and startup fails fast if the API key is missing.
     """
     # title/version appear in the auto-generated docs at /docs.
+    # Send our INFO logs (e.g. stream_finished ttft_ms=...) to stdout, where
+    # Render/Docker collect them. Without this, Python's default level is
+    # WARNING and INFO lines are silently dropped. basicConfig does nothing if
+    # logging is already configured, so calling it per app is safe.
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
     app = FastAPI(title="SupportOps API", version="0.1.0")
     # app.state: one shared client per process (it holds a connection pool),
     # read by routes through a dependency (see routes/ask.py: get_llm_client).

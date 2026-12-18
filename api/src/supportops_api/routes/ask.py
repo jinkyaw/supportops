@@ -9,15 +9,23 @@ pydantic is the Python equivalent of zod: classes describe the data's shape.
 """
 
 import logging
+import time
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
+
+# Built-in SSE (FastAPI 0.135+): a route that `yield`s ServerSentEvent objects
+# with response_class=EventSourceResponse streams them as text/event-stream.
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from supportops_api.answer import AskResponse, answer_question, fallback_response
 from supportops_api.llm.errors import LLMError
 from supportops_api.llm.types import LLMClient
 from supportops_api.retrieval import retrieve
+from supportops_api.stream_answer import stream_answer
 
 logger = logging.getLogger(__name__)
 
@@ -78,3 +86,27 @@ async def ask(
         # (may contain PII).
         logger.warning("llm_call_failed error_type=%s", type(exc).__name__)
         return fallback_response()
+
+
+# Streaming twin of /v1/ask: same request contract (AskRequest, so a client-sent
+# tenant_id is still a 422), but the answer arrives as SSE events:
+#   event: token  data: {"text": "..."}        (many)
+#   event: done   data: {"citations": [...], "needs_escalation": ..., "citation_warning": ...}
+#   event: error  data: {"message": "...", "needs_escalation": true}   (instead of done)
+# POST, not GET: the browser's EventSource only does GET, but GET would put the
+# question in the URL (logged by proxies = PII leak). The UI reads the stream
+# with fetch() instead.
+@router.post("/ask/stream", response_class=EventSourceResponse)
+async def ask_stream(
+    request: AskRequest, llm: Annotated[LLMClient, Depends(get_llm_client)]
+) -> AsyncIterator[ServerSentEvent]:
+    # Clock starts BEFORE retrieval: TTFT should include everything the user waits for.
+    started_at = time.perf_counter()
+    chunks = retrieve(request.question)
+    # aclosing: when the client disconnects, FastAPI stops this generator, and
+    # aclosing closes stream_answer -> retry wrapper -> adapter -> provider HTTP.
+    async with aclosing(
+        stream_answer(llm, request.question, chunks, started_at=started_at)
+    ) as events:
+        async for ev in events:
+            yield ServerSentEvent(event=ev.event, data=ev.data)

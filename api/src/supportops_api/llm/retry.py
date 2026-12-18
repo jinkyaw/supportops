@@ -20,7 +20,11 @@ serves other requests while we wait.
 
 import asyncio
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+
+# aclosing(gen): `async with aclosing(gen)` guarantees gen.aclose() runs when
+# the block exits, so an inner stream is closed even if WE are closed early.
+from contextlib import aclosing
 
 from supportops_api.llm.errors import LLMError, LLMRateLimitError, LLMTimeoutError
 from supportops_api.llm.types import LLMClient, LLMResult
@@ -100,11 +104,18 @@ class RetryingLLMClient:
     """
 
     def __init__(
-        self, inner: LLMClient, *, max_attempts: int = 3, total_timeout_s: float = 30.0
+        self,
+        inner: LLMClient,
+        *,
+        max_attempts: int = 3,
+        total_timeout_s: float = 30.0,
+        # Injectable so tests don't really wait (same idea as with_retries).
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._inner = inner
         self._max_attempts = max_attempts
         self._total_timeout_s = total_timeout_s
+        self._sleep = sleep
 
     async def complete(self, *, system: str, prompt: str, max_tokens: int) -> LLMResult:
         try:
@@ -116,9 +127,67 @@ class RetryingLLMClient:
                         system=system, prompt=prompt, max_tokens=max_tokens
                     ),
                     max_attempts=self._max_attempts,
+                    sleep=self._sleep,
                 )
         except TimeoutError as exc:
             # Translate to our typed error so the route's fallback handles it.
             raise LLMTimeoutError(
                 f"LLM call exceeded total budget of {self._total_timeout_s}s"
             ) from exc
+
+    async def stream(
+        self, *, system: str, prompt: str, max_tokens: int
+    ) -> AsyncIterator[str]:
+        """Retry ONLY until the first token arrives; never after.
+
+            attempt: open stream ── fails before 1st token ──► retry (backoff)
+                         │
+                     1st token ──► from here on, no retries: an error mid-stream
+                                   is raised to the caller as-is
+
+        Why: once the user has seen "Refunds are…", a retry would start a NEW
+        answer that may say something different. The user would see two
+        answers glued together. So the retryable unit is "open + first token",
+        and we reuse with_retries for it (same backoff, jitter, Retry-After).
+        """
+
+        async def open_and_get_first() -> tuple[AsyncIterator[str], str | None]:
+            # One attempt: start the inner stream and wait for its first delta.
+            deltas = self._inner.stream(
+                system=system, prompt=prompt, max_tokens=max_tokens
+            )
+            try:
+                # anext() = "give me the next item" (await-able next()).
+                # The `None` default means: an empty stream returns None
+                # instead of raising StopAsyncIteration.
+                first = await anext(deltas, None)
+            except BaseException:
+                # This attempt failed (or we were cancelled): close it so its
+                # HTTP connection doesn't linger, then let with_retries decide.
+                await deltas.aclose()  # type: ignore[attr-defined]
+                raise
+            return deltas, first
+
+        try:
+            # The total budget covers time-to-first-token (all attempts +
+            # backoff sleeps). It deliberately does NOT wrap the `yield`s below:
+            # a long answer that is streaming fine shouldn't be cut off.
+            async with asyncio.timeout(self._total_timeout_s):
+                deltas, first = await with_retries(
+                    open_and_get_first,
+                    max_attempts=self._max_attempts,
+                    sleep=self._sleep,
+                )
+        except TimeoutError as exc:
+            raise LLMTimeoutError(
+                f"no first token within {self._total_timeout_s}s"
+            ) from exc
+
+        if first is None:  # the model sent nothing at all
+            return
+        # aclosing: if our caller closes us early (client disconnected), the
+        # inner stream is closed too, which closes the provider connection.
+        async with aclosing(deltas):  # type: ignore[type-var]
+            yield first
+            async for delta in deltas:
+                yield delta
