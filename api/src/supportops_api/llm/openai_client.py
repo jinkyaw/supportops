@@ -40,11 +40,20 @@ def _translate_errors() -> Iterator[None]:
 
 class OpenAIClient:
     def __init__(
-        self, *, api_key: str, model: str, connect_timeout: float, read_timeout: float
+        self,
+        *,
+        api_key: str,
+        model: str,
+        connect_timeout: float,
+        read_timeout: float,
+        # None = api.openai.com. Set it to talk to Groq, Ollama or any other
+        # server that speaks the OpenAI chat-completions format.
+        base_url: str | None = None,
     ) -> None:
         self._model = model
         self._sdk = openai.AsyncOpenAI(
             api_key=api_key,
+            base_url=base_url,
             timeout=openai.Timeout(read_timeout, connect=connect_timeout),
             max_retries=0,  # retries live in RetryingLLMClient only
         )

@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-haiku-5-5"
     # Check the current model list on developers.openai.com before relying on it.
     openai_model: str = "gpt-5-mini"
+    # Any OpenAI-COMPATIBLE server reuses OpenAIClient by changing this URL
+    # (ADR-0003). None = the real OpenAI API. Examples:
+    #   Groq (hosted, free tier): https://api.groq.com/openai/v1
+    #   Ollama (local, free):     http://localhost:11434/v1
+    openai_base_url: str | None = None
     llm_connect_timeout_s: float = 5.0
     # Support chat: users give up after ~10-20 s. Per-attempt read timeout,
     # plus a total budget across all retries.

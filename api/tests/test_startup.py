@@ -37,3 +37,19 @@ def test_build_openai_client_with_dummy_key() -> None:
     settings = Settings(llm_provider="openai", openai_api_key="sk-openai-dummy")
     client = build_llm_client(settings)
     assert client is not None
+
+
+def test_openai_client_points_at_compatible_base_url() -> None:
+    """OPENAI_BASE_URL reroutes the same adapter to Groq/Ollama (ADR-0003)."""
+    settings = Settings(
+        llm_provider="openai",
+        openai_api_key="gsk-dummy",
+        openai_base_url="https://api.groq.com/openai/v1",
+    )
+    client = build_llm_client(settings)
+
+    # Reaching into private attributes is acceptable in a wiring test: the
+    # point is to prove the setting reaches the SDK.
+    assert str(client._inner._sdk.base_url).startswith(  # type: ignore[attr-defined]
+        "https://api.groq.com/openai/v1"
+    )

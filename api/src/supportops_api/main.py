@@ -30,6 +30,7 @@ def build_llm_client(settings: Settings) -> LLMClient:
         inner = OpenAIClient(
             api_key=settings.openai_api_key.get_secret_value(),
             model=settings.openai_model,
+            base_url=settings.openai_base_url,  # Groq / Ollama / None = OpenAI
             **timeouts,
         )
     return RetryingLLMClient(
