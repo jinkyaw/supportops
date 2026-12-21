@@ -5,7 +5,7 @@
 > and what happens when something fails.
 > **Rule:** update this file in the same commit as every feature that changes the flow.
 >
-> Last updated: Wed 16 Dec 2026 (day 5). Covers: app factory, `/health`, `/v1/ask`, LLM client layer
+> Last updated: Mon 21 Dec 2026 (day 8). Covers: token and cost meter, app factory, `/health`, `/v1/ask`, LLM client layer
 > (adapters, typed errors, retries, total budget), answer schema (validation, repair-retry, fallback), tests, CI.
 
 ---
@@ -20,6 +20,7 @@
 | Typed errors | ✅ built | `llm/errors.py` |
 | Retries + backoff + total time budget | ✅ built | `llm/retry.py` |
 | Answer schema: validate, repair once, fall back | ✅ built | `answer.py` |
+| Token and cost meter on `/v1/ask` (response + log line) | ✅ built Mon 21 Dec | `costs.py`, `prices.py`, `routes/ask.py` |
 | Retrieval | 🟡 **stub** (4 hardcoded demo chunks) | `retrieval.py` |
 | Auth / tenant from token | ⬜ not built (ADR-0002, proposed) | - |
 | Provider fallback (Claude down → OpenAI) | ⬜ not built: one provider per deploy, chosen by settings | - |
@@ -51,7 +52,7 @@
                          └─────────────────────────────────────────────────────────────────┼─────────┘
                                                                                            ▼
                                                                           Anthropic or OpenAI API
-  client ◄── 200 {"answer", "citations", "confidence", "needs_escalation"} ◄── (always this shape)
+  client ◄── 200 {"answer", "citations", "confidence", "needs_escalation", "usage"} ◄── (always this shape)
 ```
 
 **One sentence:** the route validates the question, we attach our own source chunks, the model must answer
@@ -132,7 +133,8 @@ with a fake model: no network, no API key, no state shared between tests.
 | 5 | Call the model through the retry layer | `answer_question()` → `llm.complete()` | see section 5 |
 | 6 | Validate the reply: `ModelAnswer.model_validate_json(raw, context={"sent_ids": ...})` | `answer.py` `ModelAnswer` | see section 6 |
 | 7 | Build the API response: snippets looked up from **our** chunks, not copied from the model | `answer_question()` | - |
-| 8 | FastAPI checks the result against `AskResponse` and returns JSON | `response_model=AskResponse` | - |
+| 8 | Add up tokens and cost of every LLM call made for this question, and log one `ask_finished` line | `costs.py` `add_up_calls()`, `prices.py` | model has no price → `cost_usd: null`, the answer is still sent |
+| 9 | FastAPI checks the result against `AskResponseWithUsage` and returns JSON | `response_model=AskResponseWithUsage` | - |
 
 **Example: what goes in and what comes out**
 
@@ -237,6 +239,37 @@ Field types check the **shape**; the context validator checks the **meaning**.
 
 ---
 
+## 6b. Token and cost meter (added Mon 21 Dec)
+
+```
+ask()  calls = []                          the ROUTE owns the list
+  │
+  ├─► answer_question(..., calls)
+  │      LLM call 1  800 in / 200 out ──► calls.append   (before validation: we paid either way)
+  │      invalid JSON
+  │      LLM call 2 1100 in / 150 out ──► calls.append
+  │
+  ├─► add_up_calls(calls, MODEL_PRICES)    each call priced by its own model
+  │      1900 in, 350 out, 2 calls, $0.00292
+  │
+  ├─► log   ask_finished models=... input_tokens=1900 ... latency_ms=...
+  └─► response "usage": {...}
+```
+
+| Decision | Why |
+|---|---|
+| The route owns `calls` | If call 1 works and call 2 raises `LLMError`, call 1 is still counted |
+| Price each call separately | Routing and provider fallback can use models with different prices |
+| `Decimal`, sent as a JSON string | Floats can't store most decimals exactly |
+| Unknown model → `null` cost | Zero would look free; an error would cost the customer their answer |
+| Token counts come from the provider's response | They're what the provider bills, and it works for every provider |
+
+**Limits today:** an attempt that times out returns no token counts, so any charge for it isn't seen. `/v1/ask/stream` has no
+usage yet. Usage is only in the response and the logs: the `requests` table is next. Costs are list
+prices; the demo itself runs on Groq's free plan.
+
+---
+
 ## 7. Error map: every failure, where it's caught, what the user sees
 
 | What goes wrong | Caught where | User gets | Logged |
@@ -289,7 +322,8 @@ test ──► FakeLLMClient(replies=["not json", model_json()])     tests/fakes
   whether the model is *good* is a job for evals (later weeks).
 - `model_json(confidence=7.5)` builds a valid reply with one field broken.
 - `with_retries` takes `sleep` and `rand` as parameters, so retry tests run instantly and check exact delays.
-- **36 tests**:
+- `test_costs.py`, `test_answer_usage.py`, `test_ask_usage.py`: cost arithmetic, repair calls counted, crash on call 2, unknown price, no question text in the log
+- **Written up on day 5 (36 tests; 68 in total now)**:
   - `test_health.py` (1): `/health` returns ok
   - `test_ask.py` (11): 6 bad-request cases → 422, max length ok, basic answer, LLM failure → fallback, bad input never reaches the LLM
   - `test_answer.py` (12): valid reply, repair once, fallback after 2, confidence 7.5, unknown citation (×2),

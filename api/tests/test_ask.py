@@ -11,7 +11,13 @@ def test_ask_returns_answer_schema(client: TestClient) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"answer", "citations", "confidence", "needs_escalation"}
+    assert set(body) == {
+        "answer",
+        "citations",
+        "confidence",
+        "needs_escalation",
+        "usage",
+    }
     assert isinstance(body["answer"], str)
     assert isinstance(body["citations"], list)
     assert 0.0 <= body["confidence"] <= 1.0

@@ -37,7 +37,10 @@ from pydantic import (
     field_validator,  # decorator: run our own check on one field
 )
 
-from supportops_api.llm.types import LLMClient  # the interface every LLM client fits
+from supportops_api.llm.types import (  # the interface every LLM client fits
+    LLMClient,
+    LLMResult,
+)
 from supportops_api.retrieval import Chunk  # one source chunk: (id, text)
 
 # One logger per module; __name__ is this module's name ("supportops_api.answer"),
@@ -211,7 +214,7 @@ def _error_summary(error: ValidationError) -> str:
 # `async def` = a coroutine: it can `await` slow I/O (the LLM call) and the
 # server handles other requests meanwhile. Callers must `await` it too.
 async def answer_question(
-    llm: LLMClient, question: str, chunks: list[Chunk]
+    llm: LLMClient, question: str, chunks: list[Chunk], calls: list[LLMResult]
 ) -> AskResponse:
     """Ask the model, validate, repair once, fall back. Raises only LLMError
     (the route turns that into the same fallback)."""
@@ -231,6 +234,8 @@ async def answer_question(
         result = await llm.complete(
             system=SYSTEM_PROMPT, prompt=prompt, max_tokens=MAX_ANSWER_TOKENS
         )
+        # Record every call we paid for, including ones that fail validation.
+        calls.append(result)
         try:
             # Parse the JSON text AND validate it in one step. context= passes
             # sent_ids through to citations_must_be_sent_chunks (info.context).

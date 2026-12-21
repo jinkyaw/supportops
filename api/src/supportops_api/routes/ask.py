@@ -3,7 +3,8 @@
 Flow: JSON body -> pydantic validates against AskRequest (invalid -> 422, this
 code never runs) -> retrieve() chunks -> answer_question() (answer.py: LLM
 call with retries inside the client, JSON validated, one repair, fallback)
--> AskResponse validated -> JSON to client. If the LLM still fails after
+-> add up tokens and cost of every LLM call
+-> AskResponseWithUsage validated -> JSON to client. If the LLM still fails after
 retries, the route returns an honest fallback instead of a 500.
 pydantic is the Python equivalent of zod: classes describe the data's shape.
 """
@@ -12,6 +13,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -22,8 +24,10 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from supportops_api.answer import AskResponse, answer_question, fallback_response
+from supportops_api.costs import add_up_calls
 from supportops_api.llm.errors import LLMError
-from supportops_api.llm.types import LLMClient
+from supportops_api.llm.types import LLMClient, LLMResult
+from supportops_api.prices import MODEL_PRICES
 from supportops_api.retrieval import retrieve
 from supportops_api.stream_answer import stream_answer
 
@@ -55,6 +59,23 @@ class AskRequest(BaseModel):
     question: Question
 
 
+class Usage(BaseModel):
+    """What this question used, across all of its LLM calls."""
+
+    input_tokens: int
+    output_tokens: int
+    # Sent as a JSON string ("0.00036"), so no client rounds it through a float.
+    # None = we have no price for the model that answered.
+    cost_usd: Decimal | None
+    llm_calls: int
+
+
+class AskResponseWithUsage(AskResponse):
+    """AskResponse plus usage. answer.py builds the answer; the route adds this."""
+
+    usage: Usage
+
+
 def get_llm_client(request: Request) -> LLMClient:
     """Dependency: hand the route the shared client built in create_app.
 
@@ -70,22 +91,50 @@ def get_llm_client(request: Request) -> LLMClient:
 # the result in (dependency injection).
 # async def: it awaits the LLM call (1-30 s), so the worker serves other
 # requests while waiting. Everything inside must be non-blocking.
-@router.post("/ask", response_model=AskResponse)
+@router.post("/ask", response_model=AskResponseWithUsage)
 async def ask(
     request: AskRequest, llm: Annotated[LLMClient, Depends(get_llm_client)]
-) -> AskResponse:
+) -> AskResponseWithUsage:
     # The route only wires things together; the logic lives in answer.py
     # (testable without HTTP). Validation failures are handled inside
     # answer_question; only provider failures (LLMError) come out of it.
+    started_at = time.perf_counter()
     chunks = retrieve(request.question)
+    # The route owns this list and answer_question adds to it. If call 1 works
+    # and call 2 raises LLMError, call 1 is still here, so we still count it.
+    calls: list[LLMResult] = []
     try:
-        return await answer_question(llm, request.question, chunks)
+        answer = await answer_question(llm, request.question, chunks, calls)
     except LLMError as exc:
         # Retries already happened inside the client. Degrade honestly instead
         # of returning a 500. Log the error type only; never the question text
         # (may contain PII).
         logger.warning("llm_call_failed error_type=%s", type(exc).__name__)
-        return fallback_response()
+        answer = fallback_response()
+
+    totals = add_up_calls(calls, MODEL_PRICES)
+    # One line per question: the record we search until the `requests` table
+    # exists. Numbers and model names only, never the question or the answer.
+    logger.info(
+        "ask_finished models=%s input_tokens=%d output_tokens=%d cost_usd=%s "
+        "llm_calls=%d latency_ms=%d",
+        ",".join(c.model for c in calls) or "none",
+        totals.input_tokens,
+        totals.output_tokens,
+        totals.cost_usd,
+        totals.llm_calls,
+        round((time.perf_counter() - started_at) * 1000),
+    )
+    return AskResponseWithUsage(
+        # dict(answer) = the answer's fields by name; ** passes each as an argument.
+        **dict(answer),
+        usage=Usage(
+            input_tokens=totals.input_tokens,
+            output_tokens=totals.output_tokens,
+            cost_usd=totals.cost_usd,
+            llm_calls=totals.llm_calls,
+        ),
+    )
 
 
 # Streaming twin of /v1/ask: same request contract (AskRequest, so a client-sent
