@@ -8,10 +8,13 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.20.1",
     "anthropic>=2.21.0",
     "fastapi[standard]>=0.168.0",
     "openai>=3.69.1",
+    "psycopg[binary,pool]>=3.3.10",
     "pydantic-settings>=2.16.4",
+    "sqlalchemy>=2.1.10",
 ]
 
 [build-system]

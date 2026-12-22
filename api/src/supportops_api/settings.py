@@ -32,3 +32,7 @@ class Settings(BaseSettings):
     llm_read_timeout_s: float = 20.0
     llm_total_timeout_s: float = 30.0
     llm_max_attempts: int = 3
+    # Postgres for the cost ledger, e.g. postgresql://user:pass@host:5432/db.
+    # SecretStr: the URL contains the password. None = no ledger (NullLedger),
+    # logged once at startup. Local: ../compose.yaml. Prod: Neon (ADR-0004).
+    database_url: SecretStr | None = None

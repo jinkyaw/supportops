@@ -4,7 +4,7 @@ import json
 from collections.abc import AsyncIterator
 
 from supportops_api.llm.errors import LLMError
-from supportops_api.llm.types import LLMResult
+from supportops_api.llm.types import LLMResult, StreamUsage
 
 
 # **overrides collects any keyword arguments into a dict, e.g.
@@ -90,3 +90,55 @@ DEFAULT_STREAM: list[str | LLMError] = [
     "within 30 days ",
     "[demo_refund#1].",
 ]
+
+
+class ScriptedAdapter:
+    """A fake PROVIDER adapter (it sits under Recording + Retrying, like the real
+    ones). One script item per complete() call, in order:
+        str       -> reply with this text (1 input + 1 output token)
+        LLMError  -> raise it
+        "HANG"    -> wait forever (to trigger the retry layer's total timeout)
+
+        ScriptedAdapter(["not json", LLMServerError("x"), LLMServerError("x")])
+    """
+
+    def __init__(self, script: list, *, model: str = "fake-model"):
+        self.script = list(script)
+        self.model = model
+        self.calls = 0
+
+    async def complete(self, *, system: str, prompt: str, max_tokens: int) -> LLMResult:
+        import asyncio
+
+        item = self.script[min(self.calls, len(self.script) - 1)]
+        self.calls += 1
+        if isinstance(item, LLMError):
+            raise item
+        if item == "HANG":
+            await asyncio.sleep(3600)
+        return LLMResult(
+            text=item, model=self.model, input_tokens=1000, output_tokens=200
+        )
+
+    async def stream(
+        self, *, system: str, prompt: str, max_tokens: int
+    ) -> AsyncIterator[str | StreamUsage]:
+        # Like the real adapters: text deltas, then ONE StreamUsage at the end.
+        for delta in DEFAULT_STREAM:
+            yield delta
+        yield StreamUsage(model=self.model, input_tokens=500, output_tokens=40)
+
+
+class InMemoryLedger:
+    """Keeps records in lists so tests can assert on exactly what was written."""
+
+    def __init__(self, fail_with: Exception | None = None):
+        self.requests: list = []
+        self.calls: list = []
+        self.fail_with = fail_with
+
+    async def record(self, request, calls) -> None:
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.requests.append(request)
+        self.calls.append(list(calls))

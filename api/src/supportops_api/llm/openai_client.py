@@ -13,7 +13,7 @@ from supportops_api.llm.errors import (
     LLMServerError,
     LLMTimeoutError,
 )
-from supportops_api.llm.types import LLMResult
+from supportops_api.llm.types import LLMResult, StreamUsage
 
 
 @contextmanager
@@ -36,6 +36,19 @@ def _translate_errors() -> Iterator[None]:
         raise LLMClientError(str(exc)) from exc
     except openai.OpenAIError as exc:
         raise LLMError(str(exc)) from exc
+
+
+def cached_tokens(usage: object) -> int | None:
+    """Cached part of the prompt, or None if the server didn't report it.
+
+    OpenAI and Groq cache automatically and report it here:
+        usage.prompt_tokens_details.cached_tokens   (a PART of prompt_tokens)
+    Ollama and older servers omit prompt_tokens_details entirely -> None
+    ("not reported"), which is different from 0 ("reported: no cache hit").
+    getattr(obj, name, None): read an attribute that may not exist, no error.
+    """
+    details = getattr(usage, "prompt_tokens_details", None)
+    return getattr(details, "cached_tokens", None) if details is not None else None
 
 
 class OpenAIClient:
@@ -79,11 +92,12 @@ class OpenAIClient:
             model=response.model,
             input_tokens=usage.prompt_tokens if usage else 0,
             output_tokens=usage.completion_tokens if usage else 0,
+            cached_input_tokens=cached_tokens(usage),
         )
 
     async def stream(
         self, *, system: str, prompt: str, max_tokens: int
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | StreamUsage]:
         with _translate_errors():
             # stream=True: the SDK returns an AsyncStream of chunks instead of
             # one finished response.
@@ -92,6 +106,9 @@ class OpenAIClient:
                 max_completion_tokens=max_tokens,
                 messages=self._messages(system, prompt),
                 stream=True,
+                # Ask for one extra final chunk with token counts (empty
+                # `choices`, filled `usage`). Without it, streams report none.
+                stream_options={"include_usage": True},
             )
             # `async with` closes the HTTP connection on exit (done, error, or
             # the caller closing us early), so generation and billing stop.
@@ -101,3 +118,10 @@ class OpenAIClient:
                     # so skip anything without content.
                     if chunk.choices and chunk.choices[0].delta.content:
                         yield chunk.choices[0].delta.content
+                    if chunk.usage is not None:  # only on the final chunk
+                        yield StreamUsage(
+                            model=chunk.model,
+                            input_tokens=chunk.usage.prompt_tokens,
+                            output_tokens=chunk.usage.completion_tokens,
+                            cached_input_tokens=cached_tokens(chunk.usage),
+                        )

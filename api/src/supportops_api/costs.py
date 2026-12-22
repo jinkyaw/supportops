@@ -24,10 +24,16 @@ TOKENS_PER_PRICE_UNIT = 1_000_000
 # @dataclass generates __init__ for us; frozen=True = can't be changed later.
 @dataclass(frozen=True)
 class ModelPrice:
-    """Dollars per 1 million tokens, e.g. $1 input and $5 output."""
+    """Dollars per 1 million tokens, e.g. $1 input and $5 output.
+
+    The cache rates are optional: None = no published rate, so those tokens are
+    charged at the full input price (an upper bound, never an invented discount).
+    """
 
     input_per_million: Decimal
     output_per_million: Decimal
+    cached_input_per_million: Decimal | None = None  # reading a cached prefix
+    cache_write_per_million: Decimal | None = None  # Anthropic: storing a prefix
 
 
 @dataclass(frozen=True)
@@ -42,16 +48,35 @@ class RequestUsage:
     llm_calls: int
 
 
-def calculate_cost(input_tokens: int, output_tokens: int, price: ModelPrice) -> Decimal:
+def calculate_cost(
+    input_tokens: int,
+    output_tokens: int,
+    price: ModelPrice,
+    *,
+    cached_input_tokens: int = 0,
+    cache_write_input_tokens: int = 0,
+) -> Decimal:
     """Dollar cost of ONE LLM call.
+
+    input_tokens is the TOTAL input; the cache counts are parts of it, each
+    priced at its own rate (see LLMResult):
+        uncached x input rate + cached x cache-read rate + written x cache-write rate
 
     Example, with $1 per million input and $5 per million output:
         2000 input, 300 output -> Decimal("0.0035")
         0 input, 0 output      -> Decimal("0")
     """
-    cost_usd = input_tokens * (
-        price.input_per_million / TOKENS_PER_PRICE_UNIT
-    ) + output_tokens * (price.output_per_million / TOKENS_PER_PRICE_UNIT)
+    per_token = Decimal(1) / TOKENS_PER_PRICE_UNIT
+    # `x or y`: use the cache rate if published, else the full input rate.
+    read_rate = price.cached_input_per_million or price.input_per_million
+    write_rate = price.cache_write_per_million or price.input_per_million
+    uncached = input_tokens - cached_input_tokens - cache_write_input_tokens
+    cost_usd = per_token * (
+        uncached * price.input_per_million
+        + cached_input_tokens * read_rate
+        + cache_write_input_tokens * write_rate
+        + output_tokens * price.output_per_million
+    )
     return cost_usd
 
 
@@ -83,7 +108,13 @@ def add_up_calls(calls: list[LLMResult], prices: dict[str, ModelPrice]) -> Reque
         if price is None or total_cost is None:
             total_cost = None  # one unknown price makes the whole total unknown
         else:
-            total_cost += calculate_cost(c.input_tokens, c.output_tokens, price)
+            total_cost += calculate_cost(
+                c.input_tokens,
+                c.output_tokens,
+                price,
+                cached_input_tokens=c.cached_input_tokens or 0,
+                cache_write_input_tokens=c.cache_write_input_tokens or 0,
+            )
     # Return all four totals together, as the signature promises.
     return RequestUsage(
         input_tokens=total_input,

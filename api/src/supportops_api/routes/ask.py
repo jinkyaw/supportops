@@ -6,17 +6,20 @@ call with retries inside the client, JSON validated, one repair, fallback)
 -> add up tokens and cost of every LLM call
 -> AskResponseWithUsage validated -> JSON to client. If the LLM still fails after
 retries, the route returns an honest fallback instead of a 500.
+-> ledger: one `requests` row + one `llm_calls` row per attempt (ledger.py),
+written after the answer is ready; a ledger failure never changes the response.
 pydantic is the Python equivalent of zod: classes describe the data's shape.
 """
 
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 
 # Built-in SSE (FastAPI 0.135+): a route that `yield`s ServerSentEvent objects
 # with response_class=EventSourceResponse streams them as text/event-stream.
@@ -25,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from supportops_api.answer import AskResponse, answer_question, fallback_response
 from supportops_api.costs import add_up_calls
+from supportops_api.ledger import Ledger, RequestRecord, collect_calls, record_safely
 from supportops_api.llm.errors import LLMError
 from supportops_api.llm.types import LLMClient, LLMResult
 from supportops_api.prices import MODEL_PRICES
@@ -85,6 +89,15 @@ def get_llm_client(request: Request) -> LLMClient:
     return request.app.state.llm_client
 
 
+def get_ledger(request: Request) -> Ledger:
+    """Dependency: the shared ledger (PostgresLedger, or NullLedger in tests)."""
+    return request.app.state.ledger
+
+
+def _ms_since(started_at: float) -> int:
+    return round((time.perf_counter() - started_at) * 1000)
+
+
 # On POST /v1/ask call this function. response_model: validate the output and
 # document it. `request: AskRequest` makes FastAPI parse and validate the JSON
 # body. `Depends(get_llm_client)` makes FastAPI call get_llm_client and pass
@@ -93,7 +106,11 @@ def get_llm_client(request: Request) -> LLMClient:
 # requests while waiting. Everything inside must be non-blocking.
 @router.post("/ask", response_model=AskResponseWithUsage)
 async def ask(
-    request: AskRequest, llm: Annotated[LLMClient, Depends(get_llm_client)]
+    request: AskRequest,
+    llm: Annotated[LLMClient, Depends(get_llm_client)],
+    ledger: Annotated[Ledger, Depends(get_ledger)],
+    # BackgroundTasks: FastAPI runs these AFTER the response has been sent.
+    background: BackgroundTasks,
 ) -> AskResponseWithUsage:
     # The route only wires things together; the logic lives in answer.py
     # (testable without HTTP). Validation failures are handled inside
@@ -103,14 +120,24 @@ async def ask(
     # The route owns this list and answer_question adds to it. If call 1 works
     # and call 2 raises LLMError, call 1 is still here, so we still count it.
     calls: list[LLMResult] = []
-    try:
-        answer = await answer_question(llm, request.question, chunks, calls)
-    except LLMError as exc:
-        # Retries already happened inside the client. Degrade honestly instead
-        # of returning a 500. Log the error type only; never the question text
-        # (may contain PII).
-        logger.warning("llm_call_failed error_type=%s", type(exc).__name__)
-        answer = fallback_response()
+    # attempts: filled by RecordingLLMClient with EVERY attempt, retries and
+    # failures included. `calls` above only has the ones that returned a result.
+    with collect_calls() as attempts:
+        try:
+            answer = await answer_question(llm, request.question, chunks, calls)
+            # The fallback is a constant, so equality tells us validation gave up.
+            outcome = (
+                "fallback_invalid_output"
+                if answer == fallback_response()
+                else "answered"
+            )
+        except LLMError as exc:
+            # Retries already happened inside the client. Degrade honestly instead
+            # of returning a 500. Log the error type only; never the question text
+            # (may contain PII).
+            logger.warning("llm_call_failed error_type=%s", type(exc).__name__)
+            answer = fallback_response()
+            outcome = "fallback_llm_error"
 
     totals = add_up_calls(calls, MODEL_PRICES)
     # One line per question: the record we search until the `requests` table
@@ -123,7 +150,22 @@ async def ask(
         totals.output_tokens,
         totals.cost_usd,
         totals.llm_calls,
-        round((time.perf_counter() - started_at) * 1000),
+        _ms_since(started_at),
+    )
+    # The ledger write runs after the user has the answer. If the database is
+    # slow or down, record_safely waits up to 2 s and logs the failure, but
+    # that time is no longer added to the user's response (Q3, 22 Dec).
+    background.add_task(
+        record_safely,
+        ledger,
+        RequestRecord(
+            id=uuid.uuid4(),
+            tenant_id=None,  # ADR-0002: comes from the auth dependency later
+            endpoint="ask",
+            outcome=outcome,
+            latency_ms=_ms_since(started_at),
+        ),
+        attempts,
     )
     return AskResponseWithUsage(
         # dict(answer) = the answer's fields by name; ** passes each as an argument.
@@ -147,15 +189,40 @@ async def ask(
 # with fetch() instead.
 @router.post("/ask/stream", response_class=EventSourceResponse)
 async def ask_stream(
-    request: AskRequest, llm: Annotated[LLMClient, Depends(get_llm_client)]
+    request: AskRequest,
+    llm: Annotated[LLMClient, Depends(get_llm_client)],
+    ledger: Annotated[Ledger, Depends(get_ledger)],
 ) -> AsyncIterator[ServerSentEvent]:
     # Clock starts BEFORE retrieval: TTFT should include everything the user waits for.
     started_at = time.perf_counter()
     chunks = retrieve(request.question)
     # aclosing: when the client disconnects, FastAPI stops this generator, and
     # aclosing closes stream_answer -> retry wrapper -> adapter -> provider HTTP.
-    async with aclosing(
-        stream_answer(llm, request.question, chunks, started_at=started_at)
-    ) as events:
-        async for ev in events:
-            yield ServerSentEvent(event=ev.event, data=ev.data)
+    # Outcome from the terminal event: done -> answered, error -> llm_error,
+    # neither (we were closed mid-stream) -> client_disconnected.
+    outcome = "client_disconnected"
+    with collect_calls() as attempts:
+        try:
+            async with aclosing(
+                stream_answer(llm, request.question, chunks, started_at=started_at)
+            ) as events:
+                async for ev in events:
+                    if ev.event == "done":
+                        outcome = "answered"
+                    elif ev.event == "error":
+                        outcome = "llm_error"
+                    yield ServerSentEvent(event=ev.event, data=ev.data)
+        finally:
+            # finally: also runs when the client disconnects. record_safely
+            # shields the write, so it completes even while we're cancelled.
+            await record_safely(
+                ledger,
+                RequestRecord(
+                    id=uuid.uuid4(),
+                    tenant_id=None,
+                    endpoint="ask_stream",
+                    outcome=outcome,
+                    latency_ms=_ms_since(started_at),
+                ),
+                attempts,
+            )

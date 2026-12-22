@@ -1,0 +1,132 @@
+{
+  "run_at": "2026-12-22T03:31:49+00:00",
+  "model": "openai/gpt-oss-20b",
+  "base_url": "https://api.groq.com/openai/v1",
+  "max_tokens": 64,
+  "cold": {
+    "requests": 6,
+    "avg_input_tokens": 2152,
+    "avg_cached_tokens": 0,
+    "cached_share": 0.0,
+    "p50_latency_ms": 720,
+    "avg_cost_usd": "0.0003888233333333333333333333333"
+  },
+  "warm": {
+    "requests": 6,
+    "avg_input_tokens": 2122,
+    "avg_cached_tokens": 0,
+    "cached_share": 0.0,
+    "p50_latency_ms": 669,
+    "avg_cost_usd": "0.0003838083333333333333333333333"
+  },
+  "priming": {
+    "input_tokens": 2114,
+    "cached_input_tokens": null,
+    "output_tokens": 64,
+    "latency_ms": 663,
+    "cost_usd": "0.000382420",
+    "model": "openai/gpt-oss-20b"
+  },
+  "rows": {
+    "cold": [
+      {
+        "input_tokens": 2153,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 5724,
+        "cost_usd": "0.000389050",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2151,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 571,
+        "cost_usd": "0.000388710",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2152,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 644,
+        "cost_usd": "0.000388880",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2152,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 435,
+        "cost_usd": "0.000388880",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2158,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 6071,
+        "cost_usd": "0.000389900",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2144,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 795,
+        "cost_usd": "0.000387520",
+        "model": "openai/gpt-oss-20b"
+      }
+    ],
+    "warm": [
+      {
+        "input_tokens": 2123,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 946,
+        "cost_usd": "0.000383950",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2120,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 725,
+        "cost_usd": "0.000383440",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2124,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 710,
+        "cost_usd": "0.000384120",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2124,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 550,
+        "cost_usd": "0.000384120",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2124,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 575,
+        "cost_usd": "0.000384120",
+        "model": "openai/gpt-oss-20b"
+      },
+      {
+        "input_tokens": 2118,
+        "cached_input_tokens": null,
+        "output_tokens": 64,
+        "latency_ms": 628,
+        "cost_usd": "0.000383100",
+        "model": "openai/gpt-oss-20b"
+      }
+    ]
+  }
+}

@@ -268,6 +268,98 @@ ask()  calls = []                          the ROUTE owns the list
 usage yet. Usage is only in the response and the logs: the `requests` table is next. Costs are list
 prices; the demo itself runs on Groq's free plan.
 
+## 6c. Cost ledger: `requests` + `llm_calls` (added Tue 22 Dec)
+
+The meter above only counted calls that **returned**. The provider bills every **attempt**. The ledger records each one.
+
+```
+route: with collect_calls() as attempts      one list per request (ContextVar, like AsyncLocalStorage)
+  │
+  ▼
+RetryingLLMClient ── retries happen here ──┐
+  │                                         │
+  ▼                                         │
+RecordingLLMClient  every attempt ──────────┴─► attempts.append(CallRecord)
+  │   ok        -> tokens + cost from the response
+  │   error     -> status=timeout|rate_limited|server_error|client_error, tokens NULL, cost NULL
+  │   cancelled -> total budget ran out mid-call: NULL, NOT 0 (the model may have finished and billed)
+  ▼
+provider adapter
+
+after the answer: record_safely(ledger, RequestRecord, attempts)
+  │   /v1/ask:        BackgroundTasks -> runs AFTER the response is sent (adds 0 ms for the user)
+  │   /v1/ask/stream: in `finally`, after the last event (the user already has the answer)
+  └─► PostgresLedger: ONE transaction: INSERT requests + INSERT llm_calls (n rows)
+      fails or >2 s?  log ledger_write_failed error_type=..., the row is lost, the user never waits
+```
+
+Database down (explain-back, 22 Dec): before the fix, `/v1/ask` awaited the write, so a
+dead database added up to 2 s to every answer. Test:
+`test_slow_ledger_does_not_delay_the_ask_response` (drives the ASGI app by hand, because
+TestClient waits for background tasks and can't see the order).
+
+Monday's Q1, now visible (real run, Groq, 22 Dec): call 1 returned bad JSON, the repair worked:
+
+```
+request_costs: ask | answered | attempts=2 | cost_usd=0.00089280      <- 2.5x one call's cost
+llm_calls:     1 ok 194 in / 50 out $0.00035520 ;  2 ok 282 in / 78 out $0.00053760
+```
+
+| Decision | Why | Alternative rejected |
+|---|---|---|
+| Recording sits BELOW retries | Above them it sees 1 call per question and misses every retry | Record in `answer.py`: same blind spot |
+| `ContextVar` carries the list | `LLMClient` interface stays unchanged; it's how OpenTelemetry carries trace context | Add a `recorder` arg to every `complete()`: touches every adapter and test |
+| NULL = unknown, never 0 | A timeout can still be billed; 0 would make our total lower than the invoice | Estimate tokens: a guess posing as a fact |
+| Cost stored per row, at call time | Prices change; last month's rows must keep last month's price | Join prices at query time |
+| Totals in a VIEW (`request_costs`) | Totals can't disagree with the rows they come from. `cost_usd` NULL if any attempt unknown; `known_cost_usd` = lower bound | Total columns on `requests` |
+| One transaction for both tables | No request without its calls, or calls without their request | Two separate inserts |
+| Ledger failure is logged, not raised | Losing a ledger row is bad; losing the customer's answer is worse | Fail the request (right for a billing system of record) |
+| Write is `shield`ed in its own task | A user closing the stream mid-write must not cancel the write | Plain `await` (gets cancelled with the request) |
+| Missing price: warn ONCE per model | Loud enough to notice, not one line per request (Ajinkya's idea) | Raise (costs the user the answer) |
+
+**Local setup:** `docker compose up -d db` (from `supportops/`), `DATABASE_URL` in `api/.env`, then `uv run alembic upgrade head`
+(from `api/`). No `DATABASE_URL` → `NullLedger`, logged once at startup (`ledger_disabled`). Render has no DB yet.
+
+**Limits today:** the response's `usage` still counts only returned calls; the ledger counts all attempts (two numbers:
+see the closeout question). Streams record attempts with **unknown** tokens until the adapters report stream usage.
+`tenant_id` is NULL until auth lands (ADR-0002).
+
+## 6d. Prompt caching: cached tokens, priced (added Tue 22 Dec)
+
+```
+Request 1 (cold): [ stable prefix: system + tools + policy | question A ]   provider computes + STORES the prefix
+Request 2 (warm): [ same prefix ........................... | question B ]   prefix REUSED: cheaper, faster first token
+                    └ must match EXACTLY, from the first token ┘
+
+adapter ──► LLMResult(input_tokens = TOTAL, cached_input_tokens, cache_write_input_tokens)
+              │
+              ├─ OpenAI/Groq: automatic. total = prompt_tokens, cached = prompt_tokens_details.cached_tokens
+              └─ Anthropic:   explicit. system block has cache_control: ephemeral (5-min lifetime)
+                              API's input_tokens = only the UNCACHED part -> total = input + cache_read + cache_creation
+              ▼
+cost = uncached x input rate + cached x cache-read rate + written x cache-write rate + output x output rate
+ledger: llm_calls.cached_input_tokens, cache_write_input_tokens; request_costs.known_cached_input_tokens
+```
+
+| Provider | How you turn it on | Cache read | Cache write | Lifetime | Minimum prefix |
+|---|---|---|---|---|---|
+| Groq (`openai/gpt-oss-*` only) | Automatic | 50% off | free | ~2 h unused | 128-1,024 tokens by model |
+| Claude Haiku 5.5 | `cache_control` on a block (or top-level automatic) | 0.1x input | 1.25x (5 min), 2x (1 h) | 5 min, refreshed on hit | 512 tokens |
+
+| Decision | Why |
+|---|---|
+| One convention: `input_tokens` = total, cache counts are parts | Providers disagree (Anthropic's `input_tokens` excludes cache); converting in the adapter keeps cost code provider-neutral |
+| `None` = not reported, `0` = reported miss | Ollama has no caching; a 0 there would look like "caching broken" on a dashboard |
+| No published cache rate → full input price | Upper bound, never an invented discount (Groq's $0.085 is derived from its "50% discount" sentence and labelled so) |
+| Mark only the system prompt as cacheable | It's the stable part; the question changes every request |
+
+**Why our live demo shows no cache hits yet:** our prompt is ~200 tokens (below every minimum) and the demo model
+`qwen/qwen3.8-27b` isn't on Groq's caching list. The benchmark (`scripts/cache_benchmark.py`) uses a ~2,000-token
+policy prefix on `openai/gpt-oss-20b` instead. Tool definitions (agent loop, 23-24 Dec) make the real prefix long.
+
+**Rule for every prompt from now on:** stable first (system, tools, tenant-independent policy), then per-tenant text,
+then the user's question. Anything that changes per request at the top (timestamp, request id, tenant name) kills the hit rate.
+
 ---
 
 ## 7. Error map: every failure, where it's caught, what the user sees
@@ -391,7 +483,7 @@ client ──POST {"question"}──► ask_stream()                         rou
 1. **Real LLM on the live demo:** free open-model API (decide + terms briefing Fri 18 Dec); one env var on Render.
 2. **Chat page** (Next.js) consuming `/v1/ask/stream` with fetch (cancel + error states).
 2a. **Found Fri 18 Dec (live demo):** model self-reported `confidence` isn't calibrated (said 1.0 while escalating "not in the docs"), so it becomes an eval case: confidence must track correctness. Dockerfile hard-codes port 8080; read `$PORT` instead (twelve-factor). Test fixture uses `TestClient` without `with` (new event loop per request): fine with fakes, breaks a shared real HTTP client.
-2b. **Streaming gaps:** no token counts/cost for streams yet; no SSE keep-alive pings tuned; adapters' `stream()` only tested via Docker smoke (no unit test against a mocked HTTP stream).
+2b. **Streaming gaps:** ledger rows for streams have unknown tokens/cost (adapters don't report stream usage yet); no SSE keep-alive pings tuned; adapters' `stream()` only tested via Docker smoke (no unit test against a mocked HTTP stream).
 3. **Provider structured outputs:** turn on each provider's JSON-schema mode in the adapters, so most
    bad-shape replies never happen (Pydantic still validates: bounds and citations aren't enforced by the provider).
 4. **Code fences:** a model may wrap JSON in ```` ```json ````; today that costs a repair call.

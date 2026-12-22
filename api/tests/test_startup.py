@@ -50,6 +50,7 @@ def test_openai_client_points_at_compatible_base_url() -> None:
 
     # Reaching into private attributes is acceptable in a wiring test: the
     # point is to prove the setting reaches the SDK.
-    assert str(client._inner._sdk.base_url).startswith(  # type: ignore[attr-defined]
+    # client = Retrying -> Recording -> adapter, hence ._inner._inner.
+    assert str(client._inner._inner._sdk.base_url).startswith(  # type: ignore[attr-defined]
         "https://api.groq.com/openai/v1"
     )

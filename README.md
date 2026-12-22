@@ -75,15 +75,39 @@ curl -s -X POST https://supportops-yx5z.onrender.com/v1/ask \
 - **Streaming done safely.** Text streams immediately. Citations are checked when the stream ends, and an unverifiable answer is flagged for a human instead of silently trusted. Retries happen only before the first word, so users never see two answers glued together.
 - **Honest failure.** If the model is down or rate-limited, the user gets a clear "a support agent will follow up", never a crash.
 - **Cost-aware.** Every `/v1/ask` answer reports its tokens and list-price cost, including repair calls. If the user closes the page mid-answer, generation stops upstream, so no tokens are paid for nothing. The whole demo runs on free tiers.
+- **A cost ledger, not just a meter.** Every question is a row in Postgres, and every LLM *attempt* (retries, repairs, timeouts) is a row under it. A timed-out attempt has unknown cost (`NULL`), never `$0`, because the provider may still bill it. Totals come from a view, so they can't disagree with the rows ([ADR-0004](docs/adr/0004-cost-ledger-postgres-psycopg-alembic.md)).
 - **Privacy by default.** No question or answer text in logs. The model provider doesn't train on inputs, and zero data retention is on ([ADR-0003](docs/adr/0003-openai-compatible-providers.md)).
 
 A full walkthrough of the request flow is in [docs/flow.md](docs/flow.md). Decisions are recorded as ADRs in [docs/adr/](docs/adr/).
+
+## Prompt caching: measured, not assumed
+
+The code records cached tokens from every provider and prices them at the cache rate (Claude: a read is 0.1x input; Groq: 50% off).
+To check the saving on a live provider, `api/scripts/cache_benchmark.py` sends a ~2,100-token support-policy prompt
+6 times with a unique prefix (cold) and 6 times with the same prefix (warm):
+
+```bash
+cd api && uv run python scripts/cache_benchmark.py      # writes benchmarks/cache_benchmark.json
+```
+
+| Groq `openai/gpt-oss-20b`, free plan, 22 Dec 2026 | Cold (unique prefix) | Warm (same prefix) |
+|---|---|---|
+| Avg input tokens | 2,152 | 2,122 |
+| Avg cached tokens | 0 | **0** |
+| p50 latency (64 output tokens) | 720 ms | 669 ms |
+| Avg cost per request (list price) | $0.000389 | $0.000384 |
+
+**Result: no cache hits.** Groq returned no `prompt_tokens_details` at all, even for two byte-identical requests, so
+on this account caching isn't active for this model. The latency difference is noise: two cold requests waited ~6 s in
+the queue. At ~2,000 tokens, Groq processes the prompt in ~0.12 s, so caching here would cut cost, not speed.
+Next measurement: Claude Haiku 5.5 (explicit `cache_control`, already wired), once the agent loop's tool definitions
+make the stable prefix longer than its 512-token minimum.
 
 ---
 
 ## Stack
 
-Python 3.12 · FastAPI · Pydantic v2 · pytest · Docker · Render · Groq (open models) · Next.js UI and Postgres + pgvector are next.
+Python 3.12 · FastAPI · Pydantic v2 · pytest · Postgres (psycopg 3, Alembic) · Docker · Render · Groq (open models) · Next.js UI and pgvector are next.
 
 ## Run locally
 
@@ -91,12 +115,14 @@ Python 3.12 · FastAPI · Pydantic v2 · pytest · Docker · Render · Groq (ope
 cd api
 cp .env.example .env        # add a provider key (or point it at a local Ollama)
 uv sync
-uv run pytest -q            # all tests run offline with a fake model
+docker compose -f ../compose.yaml up -d db   # optional: Postgres for the cost ledger
+uv run alembic upgrade head                   #   (set DATABASE_URL in .env first)
+uv run pytest -q            # tests use a fake model; the ledger's DB tests skip without DATABASE_URL
 uv run uvicorn --factory supportops_api.main:create_app --reload
 ```
 
 ## Status (v0.1)
 
-- **Built:** answer API with citation validation, streaming endpoint, retries and fallbacks, Docker image, live deploy.
+- **Built:** answer API with citation validation, streaming endpoint, retries and fallbacks, cost ledger (local Postgres; the live demo connects to Neon next), prompt-cache accounting, Docker image, live deploy.
 - **Next:** chat UI, real document search (keyword + semantic), multi-tenant data isolation, an evaluation suite, and staff approval before replies are sent.
 - The problem statement is still a hypothesis, not yet tested with business owners.

@@ -17,7 +17,7 @@ from supportops_api.llm.errors import (
     LLMServerError,
     LLMTimeoutError,
 )
-from supportops_api.llm.types import LLMResult
+from supportops_api.llm.types import LLMResult, StreamUsage
 
 
 def parse_retry_after(headers: Mapping[str, str]) -> float | None:
@@ -60,6 +60,34 @@ def _translate_errors() -> Iterator[None]:
         raise LLMError(str(exc)) from exc
 
 
+def cacheable_system(system: str) -> list[dict]:
+    """The system prompt as one block marked as the end of the cacheable prefix.
+
+    Anthropic caching is EXPLICIT: cache_control marks where the reusable
+    prefix ends (tools + system come first in the request, so they're cached;
+    the user's question after it isn't). "ephemeral" = the default 5-minute
+    lifetime, refreshed on every hit.
+    Below the model's minimum (512 tokens on Haiku 5.5) nothing is cached and
+    there's no error: today's ~100-token prompt won't cache; tool definitions
+    (agent loop) will push it over. Docs:
+    https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+    """
+    return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+
+
+def input_token_parts(usage: object) -> tuple[int, int | None, int | None]:
+    """(total input, cache reads, cache writes) in OUR convention (LLMResult).
+
+    Anthropic's input_tokens is only the part AFTER the last cache breakpoint,
+    so the total is the sum of all three. The cache fields can be None (or
+    missing on older SDKs), hence `or 0` for the sum.
+    """
+    uncached = usage.input_tokens  # type: ignore[attr-defined]
+    read = getattr(usage, "cache_read_input_tokens", None)
+    written = getattr(usage, "cache_creation_input_tokens", None)
+    return uncached + (read or 0) + (written or 0), read, written
+
+
 class ClaudeClient:
     def __init__(
         self, *, api_key: str, model: str, connect_timeout: float, read_timeout: float
@@ -82,23 +110,26 @@ class ClaudeClient:
             response = await self._sdk.messages.create(
                 model=self._model,
                 max_tokens=max_tokens,
-                system=system,
+                system=cacheable_system(system),
                 messages=[{"role": "user", "content": prompt}],
             )
 
         text = "".join(block.text for block in response.content if block.type == "text")
+        total, read, written = input_token_parts(response.usage)
         return LLMResult(
             text=text,
             model=response.model,
-            input_tokens=response.usage.input_tokens,
+            input_tokens=total,
             output_tokens=response.usage.output_tokens,
+            cached_input_tokens=read,
+            cache_write_input_tokens=written,
         )
 
     # `async def` + `yield` = async generator: the caller does
     # `async for delta in client.stream(...)` and gets text as it arrives.
     async def stream(
         self, *, system: str, prompt: str, max_tokens: int
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | StreamUsage]:
         with _translate_errors():
             # messages.stream(...) opens one HTTP request whose response is SSE
             # from Anthropic. `async with` guarantees the connection is closed
@@ -108,10 +139,21 @@ class ClaudeClient:
             async with self._sdk.messages.stream(
                 model=self._model,
                 max_tokens=max_tokens,
-                system=system,
+                system=cacheable_system(system),
                 messages=[{"role": "user", "content": prompt}],
             ) as response:
                 # text_stream yields only the text deltas, skipping the other
                 # event types (message_start, content_block_stop, ...).
                 async for text in response.text_stream:
                     yield text  # pause here until the caller asks for the next one
+                # The stream has ended; the SDK has assembled the full message,
+                # including usage from the message_start/message_delta events.
+                final = await response.get_final_message()
+                total, read, written = input_token_parts(final.usage)
+                yield StreamUsage(
+                    model=final.model,
+                    input_tokens=total,
+                    output_tokens=final.usage.output_tokens,
+                    cached_input_tokens=read,
+                    cache_write_input_tokens=written,
+                )
