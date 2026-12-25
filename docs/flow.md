@@ -5,7 +5,7 @@
 > and what happens when something fails.
 > **Rule:** update this file in the same commit as every feature that changes the flow.
 >
-> Last updated: Mon 21 Dec 2026 (day 8). Covers: token and cost meter, app factory, `/health`, `/v1/ask`, LLM client layer
+> Last updated: Thu 24 Dec 2026 (day 11). Covers: agent loop with tools (6e), cost ledger, prompt caching, token and cost meter, app factory, `/health`, `/v1/ask`, LLM client layer
 > (adapters, typed errors, retries, total budget), answer schema (validation, repair-retry, fallback), tests, CI.
 
 ---
@@ -21,13 +21,14 @@
 | Retries + backoff + total time budget | ✅ built | `llm/retry.py` |
 | Answer schema: validate, repair once, fall back | ✅ built | `answer.py` |
 | Token and cost meter on `/v1/ask` (response + log line) | ✅ built Mon 21 Dec | `costs.py`, `prices.py`, `routes/ask.py` |
+| Agent `POST /v1/agent`: search, look up and create tickets | ✅ built Thu 24 Dec, **off by default**, not deployed | `agent/`, `routes/agent.py` |
 | Retrieval | 🟡 **stub** (4 hardcoded demo chunks) | `retrieval.py` |
 | Auth / tenant from token | ⬜ not built (ADR-0002, proposed) | - |
 | Provider fallback (Claude down → OpenAI) | ⬜ not built: one provider per deploy, chosen by settings | - |
 | Provider structured-output mode | ⬜ not built: JSON is requested in the prompt | - |
 | Docker image + Render deploy | ✅ built (live with Groq `qwen/qwen3.8-27b` since Fri 18 Dec, ADR-0003) | `api/Dockerfile` |
 | Streaming `POST /v1/ask/stream` (SSE) + TTFT log | ✅ built Thu 17 Dec, ⚠️ explain-back owed before commit | `stream_answer.py`, `routes/ask.py`, `llm/retry.py` (`stream`) |
-| Database | ⬜ not built | - |
+| Database (cost ledger, tickets) | ✅ local Postgres; ⬜ not on Render yet | `ledger.py`, `agent/tickets.py`, `migrations/` |
 
 ---
 
@@ -242,14 +243,13 @@ Field types check the **shape**; the context validator checks the **meaning**.
 ## 6b. Token and cost meter (added Mon 21 Dec)
 
 ```
-ask()  calls = []                          the ROUTE owns the list
+ask()  with collect_calls() as attempts    filled by RecordingLLMClient (6c)
   │
-  ├─► answer_question(..., calls)
-  │      LLM call 1  800 in / 200 out ──► calls.append   (before validation: we paid either way)
-  │      invalid JSON
-  │      LLM call 2 1100 in / 150 out ──► calls.append
+  ├─► answer_question(...)
+  │      attempt 1  800 in / 200 out   ok, but invalid JSON
+  │      attempt 2 1100 in / 150 out   ok
   │
-  ├─► add_up_calls(calls, MODEL_PRICES)    each call priced by its own model
+  ├─► add_up_attempts(attempts)        each attempt already has its own price
   │      1900 in, 350 out, 2 calls, $0.00292
   │
   ├─► log   ask_finished models=... input_tokens=1900 ... latency_ms=...
@@ -258,15 +258,14 @@ ask()  calls = []                          the ROUTE owns the list
 
 | Decision | Why |
 |---|---|
-| The route owns `calls` | If call 1 works and call 2 raises `LLMError`, call 1 is still counted |
+| Usage comes from the ledger's attempts (changed Thu 24 Dec) | Response, log and ledger use one list, so they can't disagree. Failed attempts count as calls |
 | Price each call separately | Routing and provider fallback can use models with different prices |
 | `Decimal`, sent as a JSON string | Floats can't store most decimals exactly |
-| Unknown model → `null` cost | Zero would look free; an error would cost the customer their answer |
+| Any unknown attempt (failed, or no price) → `null` cost | Zero would look free, and a partial sum would look complete |
 | Token counts come from the provider's response | They're what the provider bills, and it works for every provider |
 
-**Limits today:** an attempt that times out returns no token counts, so any charge for it isn't seen. `/v1/ask/stream` has no
-usage yet. Usage is only in the response and the logs: the `requests` table is next. Costs are list
-prices; the demo itself runs on Groq's free plan.
+**Limits today:** `/v1/ask/stream` has no usage in its response (the ledger has it). Costs are list prices; the demo
+itself runs on Groq's free plan.
 
 ## 6c. Cost ledger: `requests` + `llm_calls` (added Tue 22 Dec)
 
@@ -320,9 +319,7 @@ llm_calls:     1 ok 194 in / 50 out $0.00035520 ;  2 ok 282 in / 78 out $0.00053
 **Local setup:** `docker compose up -d db` (from `supportops/`), `DATABASE_URL` in `api/.env`, then `uv run alembic upgrade head`
 (from `api/`). No `DATABASE_URL` → `NullLedger`, logged once at startup (`ledger_disabled`). Render has no DB yet.
 
-**Limits today:** the response's `usage` still counts only returned calls; the ledger counts all attempts (two numbers:
-see the closeout question). Streams record attempts with **unknown** tokens until the adapters report stream usage.
-`tenant_id` is NULL until auth lands (ADR-0002).
+**Limits today:** `tenant_id` is NULL until auth lands (ADR-0002).
 
 ## 6d. Prompt caching: cached tokens, priced (added Tue 22 Dec)
 
@@ -359,6 +356,70 @@ policy prefix on `openai/gpt-oss-20b` instead. Tool definitions (agent loop, 23-
 
 **Rule for every prompt from now on:** stable first (system, tools, tenant-independent policy), then per-tenant text,
 then the user's question. Anything that changes per request at the top (timestamp, request id, tenant name) kills the hit rate.
+
+## 6e. Agent loop: `POST /v1/agent` (added Thu 24 Dec)
+
+```
+client ── POST /v1/agent  {"question"}  + Idempotency-Key: <uuid> (optional)
+   │
+   ▼
+routes/agent.py    builds ToolContext: tenant, key, ticket store   (the model never sees these)
+   ▼
+agent/loop.py  run_agent()                                      whole loop ≤ 60 s
+   │
+   │  messages = [question]
+   │  ┌──────────────────────────────────────────────────────────────────────┐
+   └─►│ model turn (Retrying ► Recording ► OpenAI-compatible adapter)        │
+      │     ▼                                                                │
+      │ decide(reply)      PURE: no I/O                                      │
+      │     ├─ text                        ► Finish    ► answer              │
+      │     ├─ empty, or tools on turn 5   ► Escalate  ► fallback + human    │
+      │     ├─ claims a ticket, none exists ► Escalate ► fallback + human    │
+      │     └─ tool calls                  ► RunTools                        │
+      │                                         ▼                            │
+      │ execute(call)      EFFECTFUL: agent/tools.py, ≤ 5 s each             │
+      │     check name ► check arguments ► run ► result or "error: ..."      │
+      │     ▼                                                                │
+      │ messages += model's request + our result ────── next turn ───────────┘
+      ▼
+AgentResult ► ledger row (endpoint=agent) + JSON {answer, stop_reason, ticket_id, citations, steps, usage}
+```
+
+**Real run (Groq, 24 Dec):** "Can I get a refund 3 weeks after buying?" → `search_kb` → answer citing `[demo_refund#1]`.
+2 model calls, 1515 in / 58 out, $0.00144 at list price.
+
+**One ticket per request:**
+
+```
+create_ticket ► INSERT ... ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+                  ├─ inserted ► "Created ticket A"
+                  └─ conflict ► "This request already has ticket A. No new ticket was created."
+```
+
+| Decision | Why |
+|---|---|
+| `decide()` is pure | Every stop rule is tested without a model or a database |
+| Tool errors go back to the model as text | It can fix its arguments or try another way; an exception would end the run |
+| On the last turn, tools are not run | Nobody would read the result, and `create_ticket` would still change data |
+| The database enforces one ticket, not the prompt | 5 simultaneous creates make 1 ticket (`test_tickets_postgres.py`) |
+| `ticket_id` comes from the store | A model can say "I created a ticket" when it didn't |
+| Tools run one after another | Predictable order of writes. Cost: slower when a model asks for several searches |
+
+| What goes wrong | What happens | `stop_reason` |
+|---|---|---|
+| Unknown tool, bad arguments, timeout, crash | Error text to the model; the loop continues | - |
+| Model keeps asking for tools | Stops after 5 turns; fallback + human | `max_iterations` |
+| Model says "I've created a ticket" but none exists | Its answer is replaced by the fallback; flagged for a human | `false_ticket_claim` |
+| Provider down after retries | Fallback; an existing ticket's id is still given | `llm_error` |
+| Total time over 60 s | Same | `deadline` |
+
+**Limits today:**
+- **Don't enable it publicly before auth.** Anyone holding a ticket id can read that ticket's subject and status.
+- Only citations are checked. In a live run the model added its own uncited advice about "error 500", and nothing flagged it.
+- The ticket-claim check matches common English wording only. "I've passed this to our team" is not caught.
+- `needs_escalation` is only a flag in the response: nothing alerts the support team yet, although the fallback says an agent will follow up.
+- Reusing a key for a different question returns the old ticket (ADR-0005).
+- The Claude adapter has no tool support yet, so the flag refuses to start with it. It also refuses without `DATABASE_URL`.
 
 ---
 
@@ -421,6 +482,7 @@ test ──► FakeLLMClient(replies=["not json", model_json()])     tests/fakes
   - `test_answer.py` (12): valid reply, repair once, fallback after 2, confidence 7.5, unknown citation (×2),
     repair prompt content, no PII in logs, LLM error, extra key, duplicate citations, validator fails closed
   - `test_retry.py` (12): backoff, jitter, retry_after, non-retryable, total budget, the 2 guard fixes
+- `test_agent_scenarios.py` (15): customer stories for the agent with a scripted model: stop reason, human flag, tickets that really exist
 - Run: `cd api && uv run pytest -q`
 
 **CI** (`.github/workflows/api.yml`, on every push and PR): `uv sync --locked` (fails if `uv.lock` is stale)

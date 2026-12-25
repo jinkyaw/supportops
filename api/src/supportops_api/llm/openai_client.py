@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import openai
 
@@ -13,7 +14,16 @@ from supportops_api.llm.errors import (
     LLMServerError,
     LLMTimeoutError,
 )
-from supportops_api.llm.types import LLMResult, StreamUsage
+from supportops_api.llm.types import (
+    AssistantMessage,
+    LLMResult,
+    Message,
+    StreamUsage,
+    ToolCall,
+    ToolResultMessage,
+    ToolSpec,
+    UserMessage,
+)
 
 
 @contextmanager
@@ -49,6 +59,44 @@ def cached_tokens(usage: object) -> int | None:
     """
     details = getattr(usage, "prompt_tokens_details", None)
     return getattr(details, "cached_tokens", None) if details is not None else None
+
+
+def to_openai_message(message: Message) -> dict[str, Any]:
+    """Our neutral message -> the chat-completions format (OpenAI, Groq, Ollama)."""
+    # match/case on a class: like a switch over a TypeScript discriminated union.
+    match message:
+        case UserMessage():
+            return {"role": "user", "content": message.text}
+        case ToolResultMessage():
+            # tool_call_id links this result to the call that asked for it.
+            return {
+                "role": "tool",
+                "tool_call_id": message.call_id,
+                "content": message.content,
+            }
+        case AssistantMessage():
+            out: dict[str, Any] = {"role": "assistant", "content": message.text}
+            if message.tool_calls:
+                out["tool_calls"] = [
+                    {
+                        "id": c.id,
+                        "type": "function",
+                        "function": {"name": c.name, "arguments": c.arguments},
+                    }
+                    for c in message.tool_calls
+                ]
+            return out
+
+
+def to_openai_tool(tool: ToolSpec) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+        },
+    }
 
 
 class OpenAIClient:
@@ -93,6 +141,39 @@ class OpenAIClient:
             input_tokens=usage.prompt_tokens if usage else 0,
             output_tokens=usage.completion_tokens if usage else 0,
             cached_input_tokens=cached_tokens(usage),
+        )
+
+    async def complete_with_tools(
+        self,
+        *,
+        system: str,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        max_tokens: int,
+    ) -> LLMResult:
+        with _translate_errors():
+            response = await self._sdk.chat.completions.create(
+                model=self._model,
+                max_completion_tokens=max_tokens,
+                messages=[
+                    {"role": "system", "content": system},
+                    *(to_openai_message(m) for m in messages),
+                ],
+                tools=[to_openai_tool(t) for t in tools],
+            )
+        message = response.choices[0].message
+        usage = response.usage
+        return LLMResult(
+            text=message.content or "",  # None when the model only calls tools
+            model=response.model,
+            input_tokens=usage.prompt_tokens if usage else 0,
+            output_tokens=usage.completion_tokens if usage else 0,
+            cached_input_tokens=cached_tokens(usage),
+            tool_calls=tuple(
+                ToolCall(id=c.id, name=c.function.name, arguments=c.function.arguments)
+                for c in message.tool_calls or []
+                if c.type == "function"
+            ),
         )
 
     async def stream(

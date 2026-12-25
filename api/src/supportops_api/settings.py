@@ -36,3 +36,9 @@ class Settings(BaseSettings):
     # SecretStr: the URL contains the password. None = no ledger (NullLedger),
     # logged once at startup. Local: ../compose.yaml. Prod: Neon (ADR-0004).
     database_url: SecretStr | None = None
+    # Agent (POST /v1/agent). Off by default: without the flag the route doesn't
+    # exist (404), so shipping the code is separate from turning it on.
+    agent_enabled: bool = False
+    agent_max_iterations: int = 5  # model turns per question: caps cost
+    agent_tool_timeout_s: float = 5.0  # one tool run
+    agent_total_timeout_s: float = 60.0  # the whole loop: caps the user's wait

@@ -4,7 +4,53 @@
 # (like an AsyncIterable<string> in TypeScript).
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
+
+
+# --- Tool use (agent loop) -------------------------------------------------------
+# Provider-neutral shapes. Each adapter translates them to its vendor's format,
+# so agent/loop.py never knows which provider it is talking to.
+@dataclass(frozen=True)
+class ToolSpec:
+    """What we tell the model about one tool. It sees only these three fields."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]  # JSON Schema of the arguments
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """The model ASKING us to run a tool. Nothing has run yet."""
+
+    id: str  # the provider's id; our result must carry the same one
+    name: str
+    # Raw JSON text, unparsed on purpose: the model can write broken JSON, and
+    # the agent must be able to send that error back to it.
+    arguments: str
+
+
+@dataclass(frozen=True)
+class UserMessage:
+    text: str
+
+
+@dataclass(frozen=True)
+class AssistantMessage:
+    """What the model said last time. Models are stateless: we resend it all."""
+
+    text: str
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
+@dataclass(frozen=True)
+class ToolResultMessage:
+    call_id: str
+    content: str
+
+
+# `X | Y` = union type, same as in TypeScript.
+Message = UserMessage | AssistantMessage | ToolResultMessage
 
 
 @dataclass(frozen=True)
@@ -29,6 +75,7 @@ class LLMResult:
     output_tokens: int
     cached_input_tokens: int | None = None
     cache_write_input_tokens: int | None = None  # Anthropic only (explicit caching)
+    tool_calls: tuple[ToolCall, ...] = ()  # only from complete_with_tools()
 
 
 @dataclass(frozen=True)
@@ -71,4 +118,20 @@ class LLMClient(Protocol):
         disconnected) must close the upstream HTTP stream, so the provider
         stops generating and we stop paying for tokens nobody reads.
         """
+        ...
+
+
+class ToolLLMClient(Protocol):
+    """A client that can also offer tools. Separate from LLMClient, so an adapter
+    without tool support (Claude, until Fri 25 Dec) is still a valid LLMClient."""
+
+    async def complete_with_tools(
+        self,
+        *,
+        system: str,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        max_tokens: int,
+    ) -> LLMResult:
+        """One model turn: text, tool calls, or both. Raises only LLMError."""
         ...

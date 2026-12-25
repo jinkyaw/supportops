@@ -1,10 +1,11 @@
 """Test doubles: no network, no API keys, fully controlled behaviour."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 
 from supportops_api.llm.errors import LLMError
-from supportops_api.llm.types import LLMResult, StreamUsage
+from supportops_api.llm.types import LLMResult, StreamUsage, ToolCall
 
 
 # **overrides collects any keyword arguments into a dict, e.g.
@@ -108,8 +109,6 @@ class ScriptedAdapter:
         self.calls = 0
 
     async def complete(self, *, system: str, prompt: str, max_tokens: int) -> LLMResult:
-        import asyncio
-
         item = self.script[min(self.calls, len(self.script) - 1)]
         self.calls += 1
         if isinstance(item, LLMError):
@@ -142,3 +141,46 @@ class InMemoryLedger:
             raise self.fail_with
         self.requests.append(request)
         self.calls.append(list(calls))
+
+
+def tool_turn(*calls: tuple[str, dict | str], text: str = "") -> LLMResult:
+    """A model turn that asks for tools: tool_turn(("search_kb", {"query": "x"})).
+    Pass a str instead of a dict to send raw (possibly broken) JSON."""
+    return LLMResult(
+        text=text,
+        model="fake-model",
+        input_tokens=100,
+        output_tokens=20,
+        tool_calls=tuple(
+            ToolCall(
+                id=f"call_{i}",
+                name=name,
+                arguments=args if isinstance(args, str) else json.dumps(args),
+            )
+            for i, (name, args) in enumerate(calls)
+        ),
+    )
+
+
+def text_turn(text: str) -> LLMResult:
+    return LLMResult(text=text, model="fake-model", input_tokens=100, output_tokens=20)
+
+
+class FakeToolLLM:
+    """Plays the model in agent tests: one script item per turn, last one repeats.
+    LLMResult -> return it, LLMError -> raise it, "HANG" -> never answer."""
+
+    def __init__(self, *script: LLMResult | LLMError | str):
+        self.script = script
+        self.seen: list[list] = []  # a copy of the messages sent on each turn
+
+    async def complete_with_tools(
+        self, *, system, messages, tools, max_tokens
+    ) -> LLMResult:
+        self.seen.append(list(messages))
+        item = self.script[min(len(self.seen) - 1, len(self.script) - 1)]
+        if isinstance(item, LLMError):
+            raise item
+        if item == "HANG":
+            await asyncio.sleep(3600)
+        return item

@@ -3,7 +3,7 @@
 Flow: JSON body -> pydantic validates against AskRequest (invalid -> 422, this
 code never runs) -> retrieve() chunks -> answer_question() (answer.py: LLM
 call with retries inside the client, JSON validated, one repair, fallback)
--> add up tokens and cost of every LLM call
+-> add up tokens and cost of every LLM attempt
 -> AskResponseWithUsage validated -> JSON to client. If the LLM still fails after
 retries, the route returns an honest fallback instead of a 500.
 -> ledger: one `requests` row + one `llm_calls` row per attempt (ledger.py),
@@ -27,11 +27,15 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from supportops_api.answer import AskResponse, answer_question, fallback_response
-from supportops_api.costs import add_up_calls
-from supportops_api.ledger import Ledger, RequestRecord, collect_calls, record_safely
+from supportops_api.ledger import (
+    Ledger,
+    RequestRecord,
+    add_up_attempts,
+    collect_calls,
+    record_safely,
+)
 from supportops_api.llm.errors import LLMError
-from supportops_api.llm.types import LLMClient, LLMResult
-from supportops_api.prices import MODEL_PRICES
+from supportops_api.llm.types import LLMClient
 from supportops_api.retrieval import retrieve
 from supportops_api.stream_answer import stream_answer
 
@@ -64,12 +68,12 @@ class AskRequest(BaseModel):
 
 
 class Usage(BaseModel):
-    """What this question used, across all of its LLM calls."""
+    """What this question used, across all of its LLM attempts."""
 
     input_tokens: int
     output_tokens: int
     # Sent as a JSON string ("0.00036"), so no client rounds it through a float.
-    # None = we have no price for the model that answered.
+    # None = unknown: an attempt failed, or its model has no price.
     cost_usd: Decimal | None
     llm_calls: int
 
@@ -117,14 +121,11 @@ async def ask(
     # answer_question; only provider failures (LLMError) come out of it.
     started_at = time.perf_counter()
     chunks = retrieve(request.question)
-    # The route owns this list and answer_question adds to it. If call 1 works
-    # and call 2 raises LLMError, call 1 is still here, so we still count it.
-    calls: list[LLMResult] = []
     # attempts: filled by RecordingLLMClient with EVERY attempt, retries and
-    # failures included. `calls` above only has the ones that returned a result.
+    # failures included. If call 1 works and call 2 crashes, both are here.
     with collect_calls() as attempts:
         try:
-            answer = await answer_question(llm, request.question, chunks, calls)
+            answer = await answer_question(llm, request.question, chunks)
             # The fallback is a constant, so equality tells us validation gave up.
             outcome = (
                 "fallback_invalid_output"
@@ -139,13 +140,12 @@ async def ask(
             answer = fallback_response()
             outcome = "fallback_llm_error"
 
-    totals = add_up_calls(calls, MODEL_PRICES)
-    # One line per question: the record we search until the `requests` table
-    # exists. Numbers and model names only, never the question or the answer.
+    totals = add_up_attempts(attempts)
+    # One line per question: the backup record if the ledger write fails. Numbers and model names only, never the question or the answer.
     logger.info(
         "ask_finished models=%s input_tokens=%d output_tokens=%d cost_usd=%s "
         "llm_calls=%d latency_ms=%d",
-        ",".join(c.model for c in calls) or "none",
+        ",".join(a.model for a in attempts) or "none",
         totals.input_tokens,
         totals.output_tokens,
         totals.cost_usd,

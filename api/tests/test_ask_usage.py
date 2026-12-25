@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 from fastapi.testclient import TestClient
 
+from supportops_api.ledger import RecordingLLMClient
 from supportops_api.llm.errors import LLMServerError
 from supportops_api.llm.types import LLMResult
 from supportops_api.main import create_app
@@ -38,7 +39,9 @@ def result(text: str, input_tokens: int, output_tokens: int) -> LLMResult:
 
 
 def ask(llm: FakeLLMClient) -> dict:
-    client = TestClient(create_app(llm_client=llm))
+    # Same layering as main.py: usage is computed from what this layer records.
+    recorded = RecordingLLMClient(llm, model=GROQ_MODEL)
+    client = TestClient(create_app(llm_client=recorded))
     response = client.post("/v1/ask", json={"question": "secret-question"})
     assert response.status_code == 200
     return response.json()
@@ -58,12 +61,16 @@ def test_usage_covers_the_repair_call() -> None:
     assert Decimal(usage["cost_usd"]) == Decimal("0.00292")
 
 
-def test_first_call_is_counted_when_the_second_call_crashes() -> None:
+def test_failed_attempt_is_counted_and_makes_the_cost_unknown() -> None:
     body = ask(ScriptedLLM([result("not json", 800, 200), LLMServerError("down")]))
 
     assert body["needs_escalation"] is True  # the user got the fallback...
-    assert body["usage"]["llm_calls"] == 1  # ...and we still paid for call 1
-    assert body["usage"]["input_tokens"] == 800
+    usage = body["usage"]
+    assert usage["llm_calls"] == 2  # ...and BOTH attempts are visible
+    assert usage["input_tokens"] == 800  # known tokens: call 1 only
+    # Call 2 may have been billed. "Unknown" is honest; call 1's cost alone
+    # would look like the full price. Same rule as the request_costs view.
+    assert usage["cost_usd"] is None
 
 
 def test_unknown_model_still_answers_with_no_cost() -> None:

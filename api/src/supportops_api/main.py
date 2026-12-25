@@ -5,12 +5,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from psycopg_pool import AsyncConnectionPool
 
+from supportops_api.agent.loop import Limits
+from supportops_api.agent.tickets import PostgresTicketStore, TicketStore
 from supportops_api.ledger import Ledger, NullLedger, PostgresLedger, RecordingLLMClient
 from supportops_api.llm.anthropic_client import ClaudeClient
 from supportops_api.llm.openai_client import OpenAIClient
 from supportops_api.llm.retry import RetryingLLMClient
 from supportops_api.llm.types import LLMClient
-from supportops_api.routes import ask, health
+from supportops_api.routes import agent, ask, health
 from supportops_api.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -52,7 +54,8 @@ def build_llm_client(settings: Settings) -> LLMClient:
 
 def build_ledger(settings: Settings) -> tuple[Ledger, AsyncConnectionPool | None]:
     """PostgresLedger if DATABASE_URL is set, else NullLedger (logged loudly)."""
-    if settings.database_url is None:
+    # `not`, not `is None`: an empty DATABASE_URL= line in .env also means "none".
+    if not settings.database_url:
         logger.warning("ledger_disabled reason=DATABASE_URL_not_set")
         return NullLedger(), None
     # open=False: the pool connects in the lifespan below, not at import/build
@@ -65,8 +68,21 @@ def build_ledger(settings: Settings) -> tuple[Ledger, AsyncConnectionPool | None
     return PostgresLedger(pool), pool
 
 
+def build_ticket_store(pool: AsyncConnectionPool | None) -> TicketStore:
+    """Postgres, or refuse to start. No in-memory fallback: a restart would lose
+    the tickets AND the idempotency keys, so a retry would create a duplicate."""
+    if pool is None:
+        raise RuntimeError("AGENT_ENABLED needs DATABASE_URL: tickets must survive")
+    return PostgresTicketStore(pool)
+
+
 def create_app(
-    llm_client: LLMClient | None = None, ledger: Ledger | None = None
+    llm_client: LLMClient | None = None,
+    ledger: Ledger | None = None,
+    *,
+    agent_enabled: bool | None = None,
+    agent_limits: Limits | None = None,
+    ticket_store: TicketStore | None = None,
 ) -> FastAPI:
     """App factory: build the app in a function instead of a module-level global.
 
@@ -78,6 +94,8 @@ def create_app(
     and startup fails fast if the API key is missing.
     ledger: pass one in tests. If a test passes only llm_client, the ledger is a
     NullLedger, so no test ever writes to a real database by accident.
+    agent_*, ticket_store: same idea. agent_enabled=None means "read the flag from
+    settings", or off when a fake LLM is passed in.
     """
     # title/version appear in the auto-generated docs at /docs.
     # Send our INFO logs (e.g. stream_finished ttft_ms=...) to stdout, where
@@ -115,4 +133,22 @@ def create_app(
     # Express equivalent: app.use(router).
     app.include_router(health.router)
     app.include_router(ask.router)
+
+    # Feature flag: decided once at startup. Turning it on or off = a restart.
+    settings = Settings() if llm_client is None else None
+    if agent_enabled is None:
+        agent_enabled = settings.agent_enabled if settings else False
+    if agent_enabled:
+        if settings and settings.llm_provider == "anthropic":
+            # Fail at startup, not on the first customer's question.
+            raise RuntimeError("AGENT_ENABLED needs LLM_PROVIDER=openai for now")
+        if agent_limits is None and settings:
+            agent_limits = Limits(
+                max_iterations=settings.agent_max_iterations,
+                tool_timeout_s=settings.agent_tool_timeout_s,
+                total_timeout_s=settings.agent_total_timeout_s,
+            )
+        app.state.agent_limits = agent_limits or Limits()
+        app.state.ticket_store = ticket_store or build_ticket_store(pool)
+        app.include_router(agent.router)
     return app

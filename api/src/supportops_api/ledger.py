@@ -32,7 +32,7 @@ Rules the ledger follows:
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import aclosing, contextmanager
 
 # ContextVar = a variable whose value is per-request (per asyncio task), like
@@ -45,7 +45,7 @@ from uuid import UUID
 
 from psycopg_pool import AsyncConnectionPool
 
-from supportops_api.costs import calculate_cost
+from supportops_api.costs import RequestUsage, calculate_cost
 from supportops_api.llm.errors import (
     LLMClientError,
     LLMError,
@@ -53,7 +53,13 @@ from supportops_api.llm.errors import (
     LLMServerError,
     LLMTimeoutError,
 )
-from supportops_api.llm.types import LLMClient, LLMResult, StreamUsage
+from supportops_api.llm.types import (
+    LLMClient,
+    LLMResult,
+    Message,
+    StreamUsage,
+    ToolSpec,
+)
 from supportops_api.prices import MODEL_PRICES
 
 logger = logging.getLogger(__name__)
@@ -87,9 +93,11 @@ class RequestRecord:
     id: UUID
     # None until auth exists (ADR-0002); becomes NOT NULL with tenant isolation.
     tenant_id: str | None
-    endpoint: str  # "ask" | "ask_stream"
+    endpoint: str  # "ask" | "ask_stream" | "agent"
     # ask:        answered | fallback_invalid_output | fallback_llm_error
     # ask_stream: answered | llm_error | client_disconnected
+    # agent:      answered | max_iterations | empty_reply | false_ticket_claim |
+    #             llm_error | deadline
     outcome: str
     latency_ms: int
 
@@ -155,6 +163,21 @@ def call_cost(
     )
 
 
+def add_up_attempts(attempts: list[CallRecord]) -> RequestUsage:
+    """Totals for one question. The response, the log line and the
+    request_costs view all follow the same rule, so they can't disagree:
+    tokens = what we know; cost = None if ANY attempt's cost is unknown."""
+    # `x or 0`: None (unknown) adds nothing to the token totals.
+    costs = [a.cost_usd for a in attempts]
+    return RequestUsage(
+        input_tokens=sum(a.input_tokens or 0 for a in attempts),
+        output_tokens=sum(a.output_tokens or 0 for a in attempts),
+        # sum(..., Decimal(0)): start from Decimal so an empty list is Decimal(0).
+        cost_usd=None if None in costs else sum(costs, Decimal(0)),
+        llm_calls=len(attempts),
+    )
+
+
 def _status_for(error: BaseException) -> str:
     # Order matters only for readability; these classes don't inherit from each other.
     if isinstance(error, LLMTimeoutError):
@@ -215,17 +238,35 @@ class RecordingLLMClient:
         self._inner = inner
         self._model = model
 
-    async def complete(self, *, system: str, prompt: str, max_tokens: int) -> LLMResult:
+    async def _recorded(self, call: Awaitable[LLMResult]) -> LLMResult:
         started = time.perf_counter()
         try:
-            result = await self._inner.complete(
-                system=system, prompt=prompt, max_tokens=max_tokens
-            )
+            result = await call
         except (LLMError, asyncio.CancelledError) as exc:
             _append(self._model, _status_for(exc), started)
             raise  # recording never swallows an error or a cancellation
         _append(result.model, "ok", started, result)
         return result
+
+    async def complete(self, *, system: str, prompt: str, max_tokens: int) -> LLMResult:
+        return await self._recorded(
+            self._inner.complete(system=system, prompt=prompt, max_tokens=max_tokens)
+        )
+
+    async def complete_with_tools(
+        self,
+        *,
+        system: str,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        max_tokens: int,
+    ) -> LLMResult:
+        # Every turn of the agent loop is an attempt too, so its cost is counted.
+        return await self._recorded(
+            self._inner.complete_with_tools(  # type: ignore[attr-defined]
+                system=system, messages=messages, tools=tools, max_tokens=max_tokens
+            )
+        )
 
     async def stream(
         self, *, system: str, prompt: str, max_tokens: int

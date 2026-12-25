@@ -74,7 +74,7 @@ curl -s -X POST https://supportops-yx5z.onrender.com/v1/ask \
 - **No invented sources.** The model can only cite documents we gave it. Citation text is looked up by our code, so it can't be misquoted.
 - **Streaming done safely.** Text streams immediately. Citations are checked when the stream ends, and an unverifiable answer is flagged for a human instead of silently trusted. Retries happen only before the first word, so users never see two answers glued together.
 - **Honest failure.** If the model is down or rate-limited, the user gets a clear "a support agent will follow up", never a crash.
-- **Cost-aware.** Every `/v1/ask` answer reports its tokens and list-price cost, including repair calls. If the user closes the page mid-answer, generation stops upstream, so no tokens are paid for nothing. The whole demo runs on free tiers.
+- **Cost-aware.** Every `/v1/ask` answer reports its tokens and list-price cost, including retries and repair calls (cost is `null` if any attempt failed, because we can't know what it cost). If the user closes the page mid-answer, generation stops upstream, so no tokens are paid for nothing. The whole demo runs on free tiers.
 - **A cost ledger, not just a meter.** Every question is a row in Postgres, and every LLM *attempt* (retries, repairs, timeouts) is a row under it. A timed-out attempt has unknown cost (`NULL`), never `$0`, because the provider may still bill it. Totals come from a view, so they can't disagree with the rows ([ADR-0004](docs/adr/0004-cost-ledger-postgres-psycopg-alembic.md)).
 - **Privacy by default.** No question or answer text in logs. The model provider doesn't train on inputs, and zero data retention is on ([ADR-0003](docs/adr/0003-openai-compatible-providers.md)).
 

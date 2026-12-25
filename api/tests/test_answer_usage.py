@@ -1,27 +1,42 @@
-"""answer_question must record every LLM call we paid for."""
+"""add_up_attempts: one question's totals, from the ledger's attempts."""
 
-from supportops_api.answer import answer_question
-from supportops_api.llm.types import LLMResult
-from supportops_api.retrieval import retrieve
-from tests.fakes import FakeLLMClient, model_json
+from decimal import Decimal
+
+from supportops_api.costs import RequestUsage
+from supportops_api.ledger import CallRecord, add_up_attempts
 
 
-async def run(replies: list[str]) -> list[LLMResult]:
-    calls: list[LLMResult] = []  # answer_question adds to this list
-    question = "What is the refund policy?"
-    await answer_question(
-        FakeLLMClient(replies=replies), question, retrieve(question), calls
+def attempt(
+    input_tokens: int | None, output_tokens: int | None, cost: str | None
+) -> CallRecord:
+    return CallRecord(
+        attempt=1,
+        model="any",
+        status="ok" if input_tokens is not None else "timeout",
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=None,
+        cache_write_input_tokens=None,
+        cost_usd=Decimal(cost) if cost else None,
+        latency_ms=1,
     )
-    return calls
 
 
-async def test_valid_first_reply_records_one_call() -> None:
-    assert len(await run([model_json()])) == 1
+def test_attempts_are_summed_with_their_own_stored_cost() -> None:
+    attempts = [attempt(800, 200, "0.0018"), attempt(1100, 150, "0.00555")]
+    assert add_up_attempts(attempts) == RequestUsage(
+        input_tokens=1900, output_tokens=350, cost_usd=Decimal("0.00735"), llm_calls=2
+    )
 
 
-async def test_repair_records_both_calls() -> None:
-    assert len(await run(["not json", model_json()])) == 2
+def test_no_attempts_is_all_zeros() -> None:
+    assert add_up_attempts([]) == RequestUsage(
+        input_tokens=0, output_tokens=0, cost_usd=Decimal(0), llm_calls=0
+    )
 
 
-async def test_two_invalid_replies_still_record_both_calls() -> None:
-    assert len(await run(["not json", "still not json"])) == 2
+def test_one_unknown_attempt_makes_the_total_cost_unknown() -> None:
+    attempts = [attempt(800, 200, "0.0018"), attempt(None, None, None)]
+    assert add_up_attempts(attempts) == RequestUsage(
+        input_tokens=800, output_tokens=200, cost_usd=None, llm_calls=2
+    )

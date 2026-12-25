@@ -27,7 +27,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 
 from supportops_api.llm.errors import LLMError, LLMRateLimitError, LLMTimeoutError
-from supportops_api.llm.types import LLMClient, LLMResult
+from supportops_api.llm.types import LLMClient, LLMResult, Message, ToolSpec
 
 
 async def with_retries[T](
@@ -117,23 +117,44 @@ class RetryingLLMClient:
         self._total_timeout_s = total_timeout_s
         self._sleep = sleep
 
-    async def complete(self, *, system: str, prompt: str, max_tokens: int) -> LLMResult:
+    async def _within_budget(
+        self, call: Callable[[], Awaitable[LLMResult]]
+    ) -> LLMResult:
+        """Retry `call`, but never for longer than the total budget."""
         try:
             # asyncio.timeout (Python 3.11+) cancels whatever is running inside,
             # a model call or a backoff sleep, when the budget runs out.
             async with asyncio.timeout(self._total_timeout_s):
                 return await with_retries(
-                    lambda: self._inner.complete(
-                        system=system, prompt=prompt, max_tokens=max_tokens
-                    ),
-                    max_attempts=self._max_attempts,
-                    sleep=self._sleep,
+                    call, max_attempts=self._max_attempts, sleep=self._sleep
                 )
         except TimeoutError as exc:
             # Translate to our typed error so the route's fallback handles it.
             raise LLMTimeoutError(
                 f"LLM call exceeded total budget of {self._total_timeout_s}s"
             ) from exc
+
+    async def complete(self, *, system: str, prompt: str, max_tokens: int) -> LLMResult:
+        return await self._within_budget(
+            lambda: self._inner.complete(
+                system=system, prompt=prompt, max_tokens=max_tokens
+            )
+        )
+
+    async def complete_with_tools(
+        self,
+        *,
+        system: str,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        max_tokens: int,
+    ) -> LLMResult:
+        # Safe to retry: the model only ASKS for tools here. Nothing has run yet.
+        return await self._within_budget(
+            lambda: self._inner.complete_with_tools(  # type: ignore[attr-defined]
+                system=system, messages=messages, tools=tools, max_tokens=max_tokens
+            )
+        )
 
     async def stream(
         self, *, system: str, prompt: str, max_tokens: int
